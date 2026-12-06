@@ -27,6 +27,79 @@ SLOTS = 16
 KQ_MAX = 32
 ARCH = os.environ.get("K31_CUDA_ARCH", "103a")          # tests on another GPU: K31_CUDA_ARCH=120a
 KQ = (28, 24)               # K groups (128 inputs) of w13 and w2: Kimi K3.1 Pro's routed experts (latent 3584, 3072)
+# K31_STAGER_SWAR=1 (off by default): the code bytes' expansion in stage_kernel (decode staging) and expand_kernel (the
+# prompt path's copy-engine lane) by shifts and masks instead of the 256-entry table in shared memory. The table maps a
+# record byte's four 2-bit codes c to four nibbles (c << 2) | 3 (stager._lut16_cached); the same map in registers,
+# 16 record bits at a time (two bytes -> two native shorts):
+#     x = (x | x << 8) & 0x00FF00FF;  x = (x | x << 4) & 0x0F0F0F0F;  x = (x | x << 2) & 0x33333333;  (x << 2) | 0x33333333
+# writes the same bytes (checked against the table at load: _swar_ok). The kernels are bound by their own per-byte work
+# (~12 GB/s per SM through the table; the shifts were +22% per SM in the deferral lab's stager.py variant, 11-19), and
+# the decode stager sits on the critical path in ~half the MoE calls of `fast` (W2 trace: ~2.9 ms per forward at one
+# request).
+SWAR = os.environ.get("K31_STAGER_SWAR", "0") == "1"
+_SWAR_STAGE = ("""        const uint8_t* b = reinterpret_cast<const uint8_t*>(&v);
+        uint4 x0, x1;
+        uint16_t* p0 = reinterpret_cast<uint16_t*>(&x0);
+        uint16_t* p1 = reinterpret_cast<uint16_t*>(&x1);
+#pragma unroll
+        for (int q = 0; q < 8; q++) { p0[q] = lut[b[q]]; p1[q] = lut[b[8 + q]]; }
+""", """        uint4 x0, x1;
+        x0.x = k31_spread(v.x & 0xFFFFu); x0.y = k31_spread(v.x >> 16);
+        x0.z = k31_spread(v.y & 0xFFFFu); x0.w = k31_spread(v.y >> 16);
+        x1.x = k31_spread(v.z & 0xFFFFu); x1.y = k31_spread(v.z >> 16);
+        x1.z = k31_spread(v.w & 0xFFFFu); x1.w = k31_spread(v.w >> 16);
+""")
+_SWAR_EXPAND = ("""        const uint8_t* b = reinterpret_cast<const uint8_t*>(&v[q]);
+        uint4 w0, w1;
+        uint16_t* p0 = reinterpret_cast<uint16_t*>(&w0);
+        uint16_t* p1 = reinterpret_cast<uint16_t*>(&w1);
+#pragma unroll
+        for (int k = 0; k < 8; k++) { p0[k] = lut[b[k]]; p1[k] = lut[b[8 + k]]; }
+""", """        uint4 w0, w1;
+        w0.x = k31_spread(v[q].x & 0xFFFFu); w0.y = k31_spread(v[q].x >> 16);
+        w0.z = k31_spread(v[q].y & 0xFFFFu); w0.w = k31_spread(v[q].y >> 16);
+        w1.x = k31_spread(v[q].z & 0xFFFFu); w1.y = k31_spread(v[q].z >> 16);
+        w1.z = k31_spread(v[q].w & 0xFFFFu); w1.w = k31_spread(v[q].w >> 16);
+""")
+_SWAR_FN = ("""struct Dst {""", """// K31_STAGER_SWAR: 16 record bits -> 32 native bits, every 2-bit code c into the nibble (c << 2) | 3
+__device__ __forceinline__ uint32_t k31_spread(uint32_t x) {
+  x = (x | (x << 8)) & 0x00FF00FFu;
+  x = (x | (x << 4)) & 0x0F0F0F0Fu;
+  x = (x | (x << 2)) & 0x33333333u;
+  return (x << 2) | 0x33333333u;
+}
+
+struct Dst {""")
+
+
+def _swar_ok() -> bool:
+    """The shift / mask map equals the stager's table for all 256 bytes (as one-byte halves of a 16-bit input)."""
+    def spread(x):
+        x = (x | (x << 8)) & 0x00FF00FF
+        x = (x | (x << 4)) & 0x0F0F0F0F
+        x = (x | (x << 2)) & 0x33333333
+        return ((x << 2) | 0x33333333) & 0xFFFFFFFF
+    for b in range(256):
+        v = 0
+        for j in range(4):
+            v |= ((((b >> (2 * j)) & 3) << 2) | 3) << (4 * j)      # stager._lut16_cached's entry for b
+        if spread(b) & 0xFFFF != v or spread(b << 8) >> 16 != v:
+            return False
+    return True
+
+
+def source(swar: bool = None) -> str:
+    """The kernels' source; with K31_STAGER_SWAR the two table loops replaced (None if they are not there as written)."""
+    src = _SRC % dict(CHUNK=CHUNK, STAGES=STAGES, SLOTS=SLOTS, UROWS=recfmt.UNIT_ROWS, EXC=recfmt.EXC,
+                      KQ_MAX=KQ_MAX, E0=_sf6.E0, KQ13=KQ[0], KQ2=KQ[1], XT=recfmt.EXC_TILE, TILE=recfmt.TILE_ROWS)
+    if not (SWAR if swar is None else swar):
+        return src
+    for old, _new in (_SWAR_STAGE, _SWAR_EXPAND, _SWAR_FN):
+        if src.count(old) != 1:
+            return None
+    for old, new in (_SWAR_STAGE, _SWAR_EXPAND, _SWAR_FN):
+        src = src.replace(old, new)
+    return src
 _SRC = r"""
 #include <torch/extension.h>
 #include <cuda_runtime.h>
@@ -641,9 +714,14 @@ def _module():
     if not _MOD:
         from torch.utils.cpp_extension import load_inline
         os.environ.setdefault("TORCH_CUDA_ARCH_LIST", f"{ARCH[:-2]}.{ARCH[-2:]}")
-        src = _SRC % dict(CHUNK=CHUNK, STAGES=STAGES, SLOTS=SLOTS, UROWS=recfmt.UNIT_ROWS, EXC=recfmt.EXC,
-                          KQ_MAX=KQ_MAX, E0=_sf6.E0, KQ13=KQ[0], KQ2=KQ[1], XT=recfmt.EXC_TILE, TILE=recfmt.TILE_ROWS)
-        _MOD.append(load_inline(name=f"k31_stager2_{ARCH}", cpp_sources="", cuda_sources=src,
+        swar = SWAR and _swar_ok()
+        src = source(swar)
+        if src is None:                          # the table loops changed: the plain kernels (said once)
+            import sys
+            sys.stderr.write("K31 K31_STAGER_SWAR: the stager's table loops are not as written: the table kernels\n")
+            swar, src = False, source(False)
+        _MOD.append(load_inline(name=f"k31_stager2_{ARCH}" + ("_swar" if swar else ""), cpp_sources="",
+                                cuda_sources=src,
                                 extra_cuda_cflags=["-O3", "-std=c++20", f"-gencode=arch=compute_{ARCH},code=sm_{ARCH}"],
                                 verbose=False))
     return _MOD[0]
