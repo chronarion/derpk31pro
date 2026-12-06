@@ -69,15 +69,22 @@ def main():
     ref_out = os.environ.get("REF_OUT")
     ref_in = json.load(open(os.environ["REF_IN"])) if os.environ.get("REF_IN") else None
     digests, fails, checks = {}, [], 0
-    g = torch.Generator(device="cpu").manual_seed(1234)
-    for N, K in SHAPES:
+    # one generator per (shape, rows, use): the inputs do not depend on what else ran (the reference build, without
+    # dense_i8_rows, skips the graph checks; a shared generator would hand every later shape other weights)
+    def gen(*key):
+        seed = 0
+        for k in key:
+            seed = seed * 1000003 + k
+        return torch.Generator(device="cpu").manual_seed(seed & 0x7FFFFFFFFFFF)
+    for si, (N, K) in enumerate(SHAPES):
         key = f"{N}x{K}"
         if ONLY and key not in ONLY:
             continue
-        w = (torch.randn(N, K, generator=g) * 0.02).to(dev, torch.bfloat16)
+        w = (torch.randn(N, K, generator=gen(1234, si)) * 0.02).to(dev, torch.bfloat16)
         q, s, spw = pack(w)
         del w
         for M in ROWS:
+            g = gen(1234, si, M)
             x = (torch.randn(M, K, generator=g) * 1.5).to(dev, torch.bfloat16)
             y0 = (torch.randn(M, N, generator=g) * 0.5).to(dev, torch.bfloat16)
             ref = ref8(x, q, s, spw, N)
@@ -106,6 +113,7 @@ def main():
             for M in (5, 10, 20):
                 if M not in ROWS:
                     continue
+                g = gen(4321, si, M)
                 x = (torch.randn(M, K, generator=g) * 1.5).to(dev, torch.bfloat16)
                 y0 = (torch.randn(M, N, generator=g) * 0.5).to(dev, torch.bfloat16)
                 ref = ref8(x, q, s, spw, N)
