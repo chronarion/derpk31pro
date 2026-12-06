@@ -65,6 +65,13 @@ from vllm.models.kimi_k3.nvidia.ops.dsa_indexer import (_FP8_DTYPE, _FP8_MAX, _U
 
 MAX_ROWS = int(os.environ.get("K31_DSA_FUSED_ROWS", "64"))
 PARTS = os.environ.get("K31_DSA_FUSED_PARTS", "AMBC").upper()
+# K31_DSA_WKV_EARLY=1 (with part A): the indexer's merged key / weights projection (wkv_index: a BF16 GEMM, cuBLAS
+# split-K, ~17.5 us at 5 rows in the 11-19 trace) reads only the layer's input, but runs after the q / kv-a projection,
+# the norms and wq_index, on the attention's critical path. It is forked onto a side stream at the layer's top instead
+# (the same call, the same handle and shapes: the same bytes) and joined before the indexer's prologue reads it. Decode
+# calls of <= 16 rows outside a breakable capture.
+WKV_EARLY = os.environ.get("K31_DSA_WKV_EARLY", "0") == "1"
+_SIDE: dict = {"stream": None}
 CHECK = int(os.environ.get("K31_DSA_FUSED_CHECK", "0") or 0)
 _ON = {p: p in PARTS for p in "AMBC"}
 _ON["M"] = _ON["M"] and _ON["A"]
@@ -396,11 +403,32 @@ def _wrapper_forward(self, positions, hidden_states, llama_4_scaling=None, skip_
     return _fused_forward(self, positions, hidden_states, ready)
 
 
+def _breakable() -> bool:
+    """A breakable (piecewise) graph capture is under way: a fork and its join must stay in one segment."""
+    try:
+        from . import hook
+        return hook._breakable_capture()
+    except Exception:                                    # noqa: BLE001
+        return False
+
+
 def _fused_forward(self, positions, hidden_states, ready):
     """vLLM's wrapper forward for this configuration, call for call, with parts A / M / C in place of the small
     kernels (B sits in the MLA layer's forward_impl)."""
     fc, imeta, mslot = ready
     ix, layer = self.indexer, self.mla_attn
+    wkv_ev = None
+    if WKV_EARLY and _ON["A"] and hidden_states.dim() == 2 and hidden_states.shape[0] <= 16 and not _breakable():
+        main = torch.cuda.current_stream()           # K31_DSA_WKV_EARLY: wkv_index beside the q / kv-a front
+        if _SIDE["stream"] is None:
+            _SIDE["stream"] = torch.cuda.Stream(device=main.device)
+        side = _SIDE["stream"]
+        side.wait_stream(main)
+        with torch.cuda.stream(side):
+            wkv = ix.wkv_index(hidden_states)[0]
+            wkv_ev = torch.cuda.Event()
+            wkv_ev.record(side)
+        wkv.record_stream(main)
     qkv_lora = self.fused_qkv_a_proj(hidden_states)[0]
     q_c, kv_lora = qkv_lora.split([self.q_lora_rank, self.kv_lora_rank + self.qk_rope_head_dim], dim=-1)
     q_c = self.q_a_layernorm(q_c)
@@ -412,7 +440,11 @@ def _fused_forward(self, positions, hidden_states, ready):
     if _ON["A"]:
         # KimiK3DSAIndexer.forward with the key insert and the query quant in one launch, then its score()
         index_q = ix.wq_index(q_c)[0].view(-1, ix.index_num_heads, ix.index_head_dim)
-        index_k, index_weights = ix.wkv_index(hidden_states)[0].split([ix.index_head_dim, ix.index_num_heads], dim=-1)
+        if wkv_ev is not None:
+            torch.cuda.current_stream().wait_event(wkv_ev)
+        else:
+            wkv = ix.wkv_index(hidden_states)[0]
+        index_k, index_weights = wkv.split([ix.index_head_dim, ix.index_num_heads], dim=-1)
         norm = ix.k_index_norm
         weight_scale = ix.index_softmax_scale * ix.indexer_weight_scale
         mla = _ON["M"]
