@@ -33,6 +33,12 @@ ROWS = [int(r) for r in os.environ.get("ROWS", ",".join(str(m) for m in list(ran
 HAS_ROWS = hasattr(k31i8, "dense_i8_rows")
 
 
+def rows_call(x, q, s, y, spw, acc, pdx):
+    """dense_i8_rows as w8i dispatches it: launches of at most 32 rows (the kernel takes 1..32)"""
+    for r in range(0, x.shape[0], 32):
+        k31i8.dense_i8_rows(x[r:r + 32], q, s, y[r:r + 32], spw, acc, pdx)
+
+
 def pack(w):
     """w8i.quantize's packing (absmax scales: the packing, not the clip choice, is what the kernels see)."""
     W = w.float()
@@ -86,9 +92,9 @@ def main():
                 continue
             for pdx in (1, 2):
                 y = torch.empty(M, N, dtype=torch.bfloat16, device=dev)
-                k31i8.dense_i8_rows(x, q, s, y, spw, 0, pdx)
+                rows_call(x, q, s, y, spw, 0, pdx)
                 ya = y0.clone()
-                k31i8.dense_i8_rows(x, q, s, ya, spw, 1, pdx)
+                rows_call(x, q, s, ya, spw, 1, pdx)
                 torch.cuda.synchronize()
                 checks += 2
                 if not torch.equal(y, ref):
