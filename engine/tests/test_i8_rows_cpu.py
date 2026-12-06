@@ -67,6 +67,12 @@ def main():
             fails.append(f"{what}: launches {got}, expected {want}")
         if not torch.equal(y, ref):
             fails.append(f"{what}: values differ from the reference")
+    skip = w8i.I8W((torch.randn(N, K, generator=g) * 0.02).to(torch.bfloat16))   # K31_I8_ROWS_SKIP per shape
+    skip.rows = 8
+    CALLS.clear()
+    skip(torch.randn(10, K, generator=g).to(torch.bfloat16))
+    if [(n, m) for n, m, _a in CALLS] != [("dense_i8", 8), ("dense_i8", 2)]:
+        fails.append(f"a weight with rows = 8 (K31_I8_ROWS_SKIP): launches {CALLS}")
     if rows == 32:
         expect(5, [("dense_i8", 5)], "5 rows")
         expect(8, [("dense_i8", 8)], "8 rows")

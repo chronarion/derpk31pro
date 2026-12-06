@@ -25,6 +25,8 @@ CLIPS = (1.0, 0.95, 0.9, 0.85, 0.8)
 # call on the multi-row kernel with a weight ring twice as deep (more bytes in flight per warp; a timing knob, the same
 # bits)
 ROWS = max(8, min(32, int(os.environ.get("K31_I8_ROWS", "32") or 32)))
+# K31_I8_ROWS_SKIP=NxK,...: weight shapes that keep one launch per 8 rows (where the multi-row launch measured slower)
+ROWS_SKIP = {s.strip() for s in os.environ.get("K31_I8_ROWS_SKIP", "").split(",") if s.strip()}
 PDX = 2 if os.environ.get("K31_I8_PDX", "1") == "2" else 1
 
 
@@ -132,6 +134,7 @@ class I8W:
         self.ctr = torch.zeros(max(1, self.N // 16), dtype=torch.int32, device=w.device)
         self.shape = (self.N, self.K)
         self.nbytes = self.q.numel() + 4 * self.s.numel()
+        self.rows = 8 if f"{self.N}x{self.K}" in ROWS_SKIP else ROWS      # rows per launch for this weight
 
     def gemv_ok(self, M: int) -> bool:
         """__call__ takes the GEMV launches (not the one-GEMM path of long eager calls) for a call of M rows."""
@@ -151,8 +154,8 @@ class I8W:
             x = x.to(torch.bfloat16)
         if not x.is_contiguous():
             x = x.contiguous()
-        for r in range(0, M, ROWS):
-            r1 = min(M, r + ROWS)
+        for r in range(0, M, self.rows):
+            r1 = min(M, r + self.rows)
             rows(x[r:r1], self.q, self.s, y[r:r1], self.spw, 1, PDX)
         return True
 
@@ -180,10 +183,10 @@ class I8W:
             out = torch.empty((M, self.N), dtype=torch.bfloat16, device=x.device)
         m = _lib()
         rows = getattr(m, "dense_i8_rows", None)
-        if rows is not None and ((ROWS > 8 and M > 8) or PDX == 2) and out.dtype == torch.bfloat16 and \
+        if rows is not None and ((self.rows > 8 and M > 8) or PDX == 2) and out.dtype == torch.bfloat16 and \
                 out.is_contiguous():
-            for r in range(0, M, ROWS):                       # up to ROWS rows per launch, as tiles of 8
-                r1 = min(M, r + ROWS)
+            for r in range(0, M, self.rows):                  # up to K31_I8_ROWS rows per launch, as tiles of 8
+                r1 = min(M, r + self.rows)
                 rows(x[r:r1], self.q, self.s, out[r:r1], self.spw, 0, PDX)
             return out
         for r in range(0, M, 8):                              # 1-8 rows per launch
