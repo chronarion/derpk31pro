@@ -650,6 +650,10 @@ DRAFT_W8 = os.environ.get("K31_DRAFT_W8", "0") == "1"
 # K31_FUSE_UP=1: KimiRoutedOutputTransform's RMSNorm + up-projection (W8A16) + shared-expert residual add in one launch
 # (w8a16.linear_norm_res) for calls of <= 16 rows: drops the rms_norm (4.4 us) and add (1.5 us) kernels per layer
 FUSE_UP = os.environ.get("K31_FUSE_UP", "0") == "1"
+# K31_I8_ACC=1 (default; 0 = 1.3's two kernels): an int8 up-projection (K31_DENSE_FMT routed_expert_up_proj:w8i) adds
+# the shared experts' output in its GEMV's epilogue instead of a separate add kernel (w8i.I8W.addto): the same
+# rounding, so the same bits, one kernel fewer per MoE layer and request chunk
+I8_ACC = os.environ.get("K31_I8_ACC", "1") == "1"
 DRAFT_W8_LAYERS = [p for p in os.environ.get("K31_DRAFT_W8_LAYERS", "mlp.gate_up_proj,mlp.down_proj").split(",") if p]
 # K31_DRAFT_W8_HEAD=1: the drafter's base logits (the target's shared BF16 lm_head, 2.35 GB, 405 us per step in the
 # 11-17 trace) from an FP8 W8A16 copy of the head (+1.2 GB); the target's own logits keep the BF16 head
@@ -2205,7 +2209,7 @@ def _patch_model(module) -> None:
         dlp._post_attn_norm = _post_attn_norm_ps
         dlp._k31_prestage = True
         _LOG("K31_PRESTAGE: decoder layers fork the pre-gate after _pre_attn_norm")
-    if (FUSE_UP or BAND_FIN_SIDE or LATE) and not getattr(module.KimiRoutedOutputTransform, "_k31", False):
+    if (FUSE_UP or BAND_FIN_SIDE or LATE or I8_ACC) and not getattr(module.KimiRoutedOutputTransform, "_k31", False):
         rot = module.KimiRoutedOutputTransform
         orig_rot = rot.forward
 
@@ -2227,11 +2231,22 @@ def _patch_model(module) -> None:
                 from . import w8a16
                 return w8a16.linear_norm_res(hidden_states.contiguous(), w8[0], w8[1], norm.weight.data,
                                              norm.variance_epsilon, residual, rstd=rstd)
+            i8 = getattr(self.up_proj, "_k31_i8", None) if I8_ACC else None
+            if i8 is not None and residual is not None and hidden_states.dim() == 2 and \
+                    residual.dtype == torch.bfloat16 and residual.is_contiguous() and \
+                    tuple(residual.shape) == (hidden_states.shape[0], i8[1]) and \
+                    getattr(self.up_proj, "bias", None) is None and i8[0].gemv_ok(hidden_states.shape[0]):
+                h = norm(hidden_states) if norm is not None else hidden_states     # vLLM's RMSNorm, as orig_rot
+                if i8[0].addto(h, residual):             # K31_I8_ACC: residual += up(h) in the GEMV's epilogue
+                    return residual
+                return residual.add_(i8[0](h))
             return orig_rot(self, hidden_states, residual)
         rot.forward = rot_forward
         rot._k31 = True
         if FUSE_UP or BAND_FIN_SIDE:
             _LOG("routed output transform: RMSNorm + W8A16 up-projection + residual add fused (K31_FUSE_UP)")
+        if I8_ACC:
+            _LOG("routed output transform: an int8 up-projection adds the shared output in its epilogue (K31_I8_ACC)")
     if LATE and not getattr(module.KimiDecoderLayer, "_k31_late", False):
         dlate = module.KimiDecoderLayer
         orig_pan = dlate._post_attn_norm

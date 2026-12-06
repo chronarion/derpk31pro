@@ -15,6 +15,7 @@
 // t scratch (fp32, >= 548): [0, 512) partials [NT][32], [512, 544) t, then int counters cnt / ready / done / launches.
 #include <cuda_fp16.h>
 #include <cooperative_groups.h>
+#include <type_traits>
 // Cluster-reduced int8 GEMVs (dense_i8_cl / dual_cl / gu_cl kernels); EXL3_I8_CL=0 selects the
 // stream-K kernels again
 #define I8_CLUSTER
@@ -364,7 +365,8 @@ __global__ void __launch_bounds__(WPB * 32) dense_i8_cl_kernel
     OUT* __restrict__ y,
     int M, int N, int K,
     LRArgs lr,
-    int lead_lr, int lead_plain            // the leader's K share in eighths of a slice (it stages the epilogue meanwhile)
+    int lead_lr, int lead_plain,           // the leader's K share in eighths of a slice (it stages the epilogue meanwhile)
+    int acc                                // derpk31pro (BF16 out): y += the product (see dense_i8_clm_kernel)
 )
 {
     namespace cg = cooperative_groups;
@@ -502,9 +504,173 @@ __global__ void __launch_bounds__(WPB * 32) dense_i8_cl_kernel
             if (m >= M) continue;
             float v_ = 0.f;
             for (int r = 0; r < CS; ++r) v_ += *cl.map_shared_rank(&part[i], r);
-            y[(size_t) m * N + row] = cvt_out<OUT>(v_ * sc[u] + ex[u]);
+            if constexpr (std::is_same<OUT, __nv_bfloat16>::value)
+            {
+                __nv_bfloat16 o = cvt_out<OUT>(v_ * sc[u] + ex[u]);
+                if (acc) o = __float2bfloat16_rn(__bfloat162float(y[(size_t) m * N + row]) + __bfloat162float(o));
+                y[(size_t) m * N + row] = o;
+            }
+            else
+                y[(size_t) m * N + row] = cvt_out<OUT>(v_ * sc[u] + ex[u]);
         }
         if constexpr (LR) { __syncthreads(); if (threadIdx.x < 32) lr_group_done(lr.t, threadIdx.x, groups); }
+    }
+    cl.sync();
+}
+
+// derpk31pro (K31_I8_ROWS): dense_i8_cl_kernel for 1 .. 8 * MT rows in one launch, BF16 out, no low-rank term. Each
+// warp streams its weight units once and feeds the same decoded A fragments to every 8-row tile of x, so tile r's
+// accumulators see exactly the mma sequence that dense_i8_cl_kernel computes for rows 8 r .. 8 r + 7 launched by
+// themselves: the same K slices per warp and block, the same cluster size (both depend on N and K only, never on the
+// row count) and the same reduction order. Every row's result is the 8-row launch's, bit for bit, while the weights
+// are read once instead of once per 8 rows. ACC = 1: y is read and y + (the product rounded to BF16) is written back
+// with one more rounding, which is what torch's in-place add of the two BF16 tensors computes (the routed output's
+// residual add, fused). PD: the weight ring's depth (2 for SPW 4 as in dense_i8_cl_kernel; any depth gives the same
+// bits).
+template <int SPW, int PD, int MT, int MINB>
+__global__ void __launch_bounds__(WPB * 32, MINB) dense_i8_clm_kernel
+(
+    const uint4* __restrict__ w,
+    const float* __restrict__ scale,
+    const half* __restrict__ x,
+    __nv_bfloat16* __restrict__ y,
+    int M, int N, int K,
+    int lead_plain,
+    int acc
+)
+{
+    namespace cg = cooperative_groups;
+    cg::cluster_group cl = cg::this_cluster();
+    const int CS = (int) cl.num_blocks(), rank = (int) cl.block_rank();
+    const int g = blockIdx.x / CS;
+    const int kb_n = K / 32, lane = threadIdx.x % 32, wid = threadIdx.x / 32;
+    const int lead = CS > 1 ? lead_plain : 8;
+    auto cum = [&](int r) { return r == 0 ? 0 : lead + 8 * (r - 1); };      // in eighths
+    const int W8 = cum(CS);
+    const int s0 = (int) ((int64_t) kb_n * cum(rank) / W8), s1 = (int) ((int64_t) kb_n * cum(rank + 1) / W8);
+    const int a = s0 + (s1 - s0) * wid / WPB, b = s0 + (s1 - s0) * (wid + 1) / WPB, n = b - a;
+    __shared__ float red[WPB][SPW * 4][33];
+    __shared__ float part[MT][SPW * 4 * 32];
+    float c[MT][SPW][4];
+    #pragma unroll
+    for (int r = 0; r < MT; ++r)
+        #pragma unroll
+        for (int s = 0; s < SPW; ++s) c[r][s][0] = c[r][s][1] = c[r][s][2] = c[r][s][3] = 0.f;
+    if (n > 0)
+    {
+        const uint4* pf = w + ((size_t) g * kb_n + a) * 32 * SPW + lane;
+        const uint4* const pend = pf + (size_t) n * 32 * SPW;
+        uint4 ring[PD][SPW];
+        #pragma unroll
+        for (int i = 0; i < PD; ++i)
+        {
+            #pragma unroll
+            for (int s = 0; s < SPW; ++s) ring[i][s] = pf < pend ? __ldg(pf + s * 32) : make_uint4(0, 0, 0, 0);
+            pf += 32 * SPW;
+        }
+        asm volatile("griddepcontrol.wait;" ::: "memory");   // hecate (EXL3_I8_PDL): x comes from the previous kernel
+        const int xn = lane / 4, kq = (lane % 4) * 2;
+        bool live[MT];
+        const uint32_t* xr[MT];
+        #pragma unroll
+        for (int r = 0; r < MT; ++r)
+        {
+            live[r] = xn + 8 * r < M;
+            xr[r] = (const uint32_t*) (x + (size_t) (live[r] ? xn + 8 * r : 0) * K + kq);
+        }
+        int kb = a;
+        for (int done = 0; done < n; done += PD)
+        {
+            #pragma unroll
+            for (int j = 0; j < PD; ++j)
+            {
+                if (done + j >= n) break;
+                const bool more = pf < pend;
+                uint32_t bb[MT][4];
+                #pragma unroll
+                for (int r = 0; r < MT; ++r)
+                    #pragma unroll
+                    for (int t = 0; t < 2; ++t)
+                    {
+                        const int k0 = kb * 32 + t * 16;
+                        bb[r][2 * t] = live[r] ? bf2h2(__ldg(xr[r] + k0 / 2)) : 0u;
+                        bb[r][2 * t + 1] = live[r] ? bf2h2(__ldg(xr[r] + k0 / 2 + 4)) : 0u;
+                    }
+                #pragma unroll
+                for (int s = 0; s < SPW; ++s)
+                {
+                    const uint32_t ww[4] = {ring[j][s].x, ring[j][s].y, ring[j][s].z, ring[j][s].w};
+                    #pragma unroll
+                    for (int t = 0; t < 2; ++t)
+                    {
+                        uint32_t aa[4];
+                        dec_i8(ww[2 * t], aa); dec_i8(ww[2 * t + 1], aa + 2);
+                        #pragma unroll
+                        for (int r = 0; r < MT; ++r) mma16816(c[r][s], aa, bb[r][2 * t], bb[r][2 * t + 1]);
+                    }
+                    if (more) ring[j][s] = __ldg(pf + s * 32);
+                }
+                pf += 32 * SPW;
+                ++kb;
+            }
+        }
+    }
+    asm volatile("griddepcontrol.launch_dependents;");   // hecate (EXL3_I8_PDL): the next kernel may start its prologue
+    // each tile's warp partials summed in dense_i8_cl_kernel's order, one tile at a time through the same scratch
+    #pragma unroll
+    for (int r = 0; r < MT; ++r)
+    {
+        #pragma unroll
+        for (int s = 0; s < SPW; ++s)
+            #pragma unroll
+            for (int e = 0; e < 4; ++e) red[wid][s * 4 + e][lane] = c[r][s][e];
+        __syncthreads();
+        for (int i = threadIdx.x; i < SPW * 4 * 32; i += blockDim.x)
+        {
+            float v_ = 0.f;
+            #pragma unroll
+            for (int w_ = 0; w_ < WPB; ++w_) v_ += red[w_][i / 32][i % 32];
+            part[r][i] = v_;
+        }
+        __syncthreads();
+    }
+    // the leader stages the row scales before the cluster barrier (as dense_i8_cl_kernel)
+    constexpr int PER = (SPW * 4 * 32 + WPB * 32 - 1) / (WPB * 32);
+    float sc[PER]; float ex[PER];
+    if (rank == 0)
+    {
+        #pragma unroll
+        for (int u = 0; u < PER; ++u)
+        {
+            const int i = threadIdx.x + u * WPB * 32;
+            sc[u] = 0.f; ex[u] = 0.f;
+            if (i < SPW * 4 * 32)
+            {
+                const int q = i / 32, l = i % 32, s = q / 4, e = q % 4;
+                const int row = g * SPW * 16 + s * 16 + l / 4 + (e >= 2 ? 8 : 0), m = (l % 4) * 2 + (e & 1);
+                if (m < M) sc[u] = scale[row];
+            }
+        }
+    }
+    cl.sync();
+    if (rank == 0)
+    {
+        #pragma unroll
+        for (int r = 0; r < MT; ++r)
+            #pragma unroll
+            for (int u = 0; u < PER; ++u)
+            {
+                const int i = threadIdx.x + u * WPB * 32;
+                if (i >= SPW * 4 * 32) continue;
+                const int q = i / 32, l = i % 32, s = q / 4, e = q % 4;
+                const int row = g * SPW * 16 + s * 16 + l / 4 + (e >= 2 ? 8 : 0), m = (l % 4) * 2 + (e & 1) + 8 * r;
+                if (m >= M) continue;
+                float v_ = 0.f;
+                for (int rr = 0; rr < CS; ++rr) v_ += *cl.map_shared_rank(&part[r][i], rr);
+                __nv_bfloat16 o = cvt_out<__nv_bfloat16>(v_ * sc[u] + ex[u]);
+                if (acc) o = __float2bfloat16_rn(__bfloat162float(y[(size_t) m * N + row]) + __bfloat162float(o));
+                y[(size_t) m * N + row] = o;
+            }
     }
     cl.sync();
 }
@@ -1122,7 +1288,7 @@ __global__ void __launch_bounds__(WPB * 32) dense_i8_dual_kernel
 
 template <int SPW, int PD, typename OUT>
 void launch(const at::Tensor& x, const at::Tensor& w8, const at::Tensor& scale, at::Tensor& y, at::Tensor& y32,
-            at::Tensor& ctr, int M, int N, int K, cudaStream_t stream, Graph* graph, const DenseI8LR* lrp)
+            at::Tensor& ctr, int M, int N, int K, cudaStream_t stream, Graph* graph, const DenseI8LR* lrp, int acc = 0)
 {
     const int sms = at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
     const int total = N / (16 * SPW) * (K / 32), warps = sms * 2 * WPB;
@@ -1165,8 +1331,8 @@ void launch(const at::Tensor& x, const at::Tensor& w8, const at::Tensor& scale, 
         }
         static const int lead_lr = [] { const char* e = getenv("EXL3_I8_CL_LEAD_LR"); return e ? atoi(e) : 6; }();
         static const int lead_pl = [] { const char* e = getenv("EXL3_I8_CL_LEAD"); return e ? atoi(e) : 8; }();
-        if (lrp) { auto kernel = dense_i8_cl_kernel<SPW, PD, OUT, true>; cuda_check(cudaLaunchKernelEx(&cfg, kernel, wp, sp, xp, yp, M, N, K, lra, lead_lr, lead_pl)); kfn = (void*) kernel; }
-        else { auto kernel = dense_i8_cl_kernel<SPW, PD, OUT, false>; cuda_check(cudaLaunchKernelEx(&cfg, kernel, wp, sp, xp, yp, M, N, K, lra, lead_lr, lead_pl)); kfn = (void*) kernel; }
+        if (lrp) { auto kernel = dense_i8_cl_kernel<SPW, PD, OUT, true>; cuda_check(cudaLaunchKernelEx(&cfg, kernel, wp, sp, xp, yp, M, N, K, lra, lead_lr, lead_pl, 0)); kfn = (void*) kernel; }
+        else { auto kernel = dense_i8_cl_kernel<SPW, PD, OUT, false>; cuda_check(cudaLaunchKernelEx(&cfg, kernel, wp, sp, xp, yp, M, N, K, lra, lead_lr, lead_pl, acc)); kfn = (void*) kernel; }
         if (graph)
         {
             graph->record_param(kfn, GP_gemm_A, 2);
@@ -1220,7 +1386,95 @@ void launch(const at::Tensor& x, const at::Tensor& w8, const at::Tensor& scale, 
     cuda_check(cudaPeekAtLastError());
 }
 
+#ifdef I8_CLUSTER
+// derpk31pro (K31_I8_ROWS): dense_i8_clm_kernel's launch. The grid, cluster size and leader share are launch()'s
+// cluster path's for the same N and K (the same environment knobs), which is what makes its rows bit-equal to
+// 8-row launches of dense_i8_cl_kernel. PDX = the ring depth as a multiple of dense_i8_cl_kernel's (1 or 2).
+template <int SPW, int PD, int MT>
+void launch_rows_mt(const half* xp, const uint4* wp, const float* sp, __nv_bfloat16* yp, int M, int N, int K, int acc,
+                    cudaStream_t stream)
+{
+    const int sms = at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
+    const int groups = N / (16 * SPW), kb_n = K / 32;
+    static const int cl_bps = [] { const char* e = getenv("EXL3_I8_CL_BPS"); return e ? atoi(e) : 2; }();
+    static const int cs_lk = [] { const char* e = getenv("EXL3_I8_CL_CS_LK"); return e ? atoi(e) : 0; }();
+    static const int lead_pl = [] { const char* e = getenv("EXL3_I8_CL_LEAD"); return e ? atoi(e) : 8; }();
+    static const bool i8_pdl = [] { const char* e = getenv("EXL3_I8_PDL"); return e && atoi(e) != 0; }();
+    int CS = (sms * cl_bps + groups / 2) / groups;
+    if (cs_lk > 0 && K >= 8192) CS = cs_lk;
+    CS = std::max(1, std::min(8, std::min(CS, kb_n / WPB)));
+    cudaLaunchConfig_t cfg = {}; cudaLaunchAttribute at[2];
+    at[0].id = cudaLaunchAttributeClusterDimension; at[0].val.clusterDim.x = CS; at[0].val.clusterDim.y = 1; at[0].val.clusterDim.z = 1;
+    at[1].id = cudaLaunchAttributeProgrammaticStreamSerialization; at[1].val.programmaticStreamSerializationAllowed = 1;
+    cfg.gridDim = dim3(groups * CS); cfg.blockDim = dim3(WPB * 32); cfg.dynamicSmemBytes = 0; cfg.stream = stream;
+    cfg.attrs = at; cfg.numAttrs = i8_pdl ? 2 : 1;
+    constexpr int MINB = MT > 1 ? 2 : 1;
+    auto kernel = dense_i8_clm_kernel<SPW, PD, MT, MINB>;
+    cuda_check(cudaLaunchKernelEx(&cfg, kernel, wp, sp, xp, yp, M, N, K, lead_pl, acc));
+}
+
+template <int SPW, int PD>
+void launch_rows(const half* xp, const uint4* wp, const float* sp, __nv_bfloat16* yp, int M, int N, int K, int acc,
+                 cudaStream_t stream)
+{
+    switch ((M + 7) / 8)
+    {
+        case 2: launch_rows_mt<SPW, PD, 2>(xp, wp, sp, yp, M, N, K, acc, stream); break;
+        case 3: launch_rows_mt<SPW, PD, 3>(xp, wp, sp, yp, M, N, K, acc, stream); break;
+        default: launch_rows_mt<SPW, PD, 4>(xp, wp, sp, yp, M, N, K, acc, stream); break;
+    }
+}
+#endif
+
 }  // namespace
+
+// derpk31pro (K31_I8_ROWS): y [M, N] bf16 (= or, acc = 1, +=) x [M, K] bf16 @ dequant(w8, scale)^T for 1..32 rows in
+// one launch, each row bit-equal to dense_i8's (8-row launches): 1..8 rows run dense_i8_cl_kernel itself, more rows
+// dense_i8_clm_kernel; pdx = 1 or 2: the multi-tile kernel's weight ring depth as a multiple of dense_i8's (the same
+// bits either way)
+void dense_i8_rows
+(
+    const at::Tensor& x,
+    const at::Tensor& w8,
+    const at::Tensor& scale,
+    at::Tensor& y,
+    int64_t spw,
+    int64_t acc,
+    int64_t pdx
+)
+{
+#ifdef I8_CLUSTER
+    const at::cuda::OptionalCUDAGuard device_guard(x.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+    const int K = (int) x.size(-1), M = (int) (x.numel() / K), N = (int) y.size(-1);
+    TORCH_CHECK(i8_cl_on(), "dense_i8_rows: needs the cluster-reduced kernels (EXL3_I8_CL unset or 1)");
+    TORCH_CHECK(M >= 1 && M <= 32, "dense_i8_rows: 1..32 rows, got ", M);
+    TORCH_CHECK(x.dtype() == at::kBFloat16 && x.is_contiguous(), "dense_i8_rows: x must be contiguous bf16");
+    TORCH_CHECK(y.dtype() == at::kBFloat16 && y.is_contiguous() && y.numel() == (int64_t) M * N,
+                "dense_i8_rows: y must be a contiguous bf16 [M, N]");
+    TORCH_CHECK(K % 32 == 0 && N % (16 * spw) == 0, "dense_i8_rows: shape ", N, "x", K, " vs SPW ", spw);
+    TORCH_CHECK(w8.numel() == (int64_t) N * K && scale.numel() == N, "dense_i8_rows: weight / scale size");
+    TORCH_CHECK(pdx == 1 || pdx == 2, "dense_i8_rows: pdx 1 or 2");
+    const int a = acc ? 1 : 0;
+    if (M <= 8)                              // one tile: dense_i8_cl_kernel itself (its scratch arguments are not
+    {                                        // read on the cluster path: y stands in for them)
+        if (spw == 4) launch<4, 2, __nv_bfloat16>(x, w8, scale, y, y, y, M, N, K, stream, nullptr, nullptr, a);
+        else if (spw == 2) launch<2, 4, __nv_bfloat16>(x, w8, scale, y, y, y, M, N, K, stream, nullptr, nullptr, a);
+        else launch<1, 8, __nv_bfloat16>(x, w8, scale, y, y, y, M, N, K, stream, nullptr, nullptr, a);
+        return;
+    }
+    const half* xp = (const half*) x.data_ptr();
+    const uint4* wp = (const uint4*) w8.data_ptr();
+    const float* sp = (const float*) scale.data_ptr();
+    __nv_bfloat16* yp = (__nv_bfloat16*) y.data_ptr();
+    if (spw == 4) { if (pdx == 2) launch_rows<4, 4>(xp, wp, sp, yp, M, N, K, a, stream); else launch_rows<4, 2>(xp, wp, sp, yp, M, N, K, a, stream); }
+    else if (spw == 2) { if (pdx == 2) launch_rows<2, 8>(xp, wp, sp, yp, M, N, K, a, stream); else launch_rows<2, 4>(xp, wp, sp, yp, M, N, K, a, stream); }
+    else { if (pdx == 2) launch_rows<1, 16>(xp, wp, sp, yp, M, N, K, a, stream); else launch_rows<1, 8>(xp, wp, sp, yp, M, N, K, a, stream); }
+    cuda_check(cudaPeekAtLastError());
+#else
+    TORCH_CHECK(false, "dense_i8_rows: built without I8_CLUSTER");
+#endif
+}
 
 void dense_i8_gr
 (

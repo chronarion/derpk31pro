@@ -10,6 +10,8 @@ void Graph::record_param(void*, int, int, int) {}
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("dense_i8", &dense_i8, "y [M, N] (fp16 or fp32) = x [M, K] fp16 @ dequant(w8, scale)^T, 1..8 rows");
+  m.def("dense_i8_rows", &dense_i8_rows, "y [M, N] bf16 (acc: +=) x [M, K] bf16 @ dequant(w8, scale)^T, 1..32 rows "
+        "in one launch, each row bit-equal to dense_i8");
   m.def("dense_i8_dual", &dense_i8_dual, "two int8 GEMVs on one x, one launch");
   m.def("dense_i8_gu_act", &dense_i8_gu_act, "gate + up int8 GEMVs and the SiLU product, one launch");
 }

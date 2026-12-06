@@ -4,7 +4,11 @@ load, BF16 / float32 y): K31_DENSE_FMT ...:w8i.
 Weights: int8 codes (code - 128) with one float32 scale per output row, from the BF16 checkpoint weight, the clip per
 row chosen from {1.0, 0.95, 0.9, 0.85, 0.8} x the row's absmax by squared error (light-tailed rows keep absmax,
 heavy-tailed ones trade their outliers for finer steps), packed in the kernel's mma fragment order (Hecate's
-to_i8_copy). The kernel takes 1-8 rows; longer calls (prompt chunks) run in groups of 8 rows.
+to_i8_copy). The kernel takes 1-8 rows; since 1.4 a launch takes up to K31_I8_ROWS (default 32) rows as tiles of 8
+(dense_i8_rows), so a decode step with several requests in flight reads each weight once instead of once per 8 rows,
+and every row's result is bit for bit what the 8-row launches gave (the same K slices, cluster size and sums; tested
+in tests/test_i8_rows.py). K31_I8_ROWS=8: one launch per 8 rows, as in 1.0-1.3. Longer eager calls (prompt chunks)
+take one GEMM (K31_I8_BIG_M, below).
 Quiet-GPU timing (tests/bench_i8.py, 4 rows, fp16 build): 12288 x 7168 18.7 us, 7168 x 12288 19.7, 7168 x 3584 9.2,
 3584 x 7168 9.3, 2112 x 7168 7.4, the 163840 x 7168 head 199 us (5.9 TB/s).
 """
@@ -17,6 +21,10 @@ from . import flags
 
 _LIB: dict = {}
 CLIPS = (1.0, 0.95, 0.9, 0.85, 0.8)
+# K31_I8_ROWS: the most rows one GEMV launch takes (8 .. 32; 8 = 1.0-1.3's one launch per 8 rows); K31_I8_PDX=2: the
+# multi-row kernel's weight ring twice as deep (a timing knob: the same bits)
+ROWS = max(8, min(32, int(os.environ.get("K31_I8_ROWS", "32") or 32)))
+PDX = 2 if os.environ.get("K31_I8_PDX", "1") == "2" else 1
 
 
 def _lib():
@@ -124,6 +132,29 @@ class I8W:
         self.shape = (self.N, self.K)
         self.nbytes = self.q.numel() + 4 * self.s.numel()
 
+    def gemv_ok(self, M: int) -> bool:
+        """__call__ takes the GEMV launches (not the one-GEMM path of long eager calls) for a call of M rows."""
+        big = flags.num("K31_I8_BIG_M", 16) or 1 << 30
+        return M <= big or torch.cuda.is_current_stream_capturing()
+
+    def addto(self, x: torch.Tensor, y: torch.Tensor) -> bool:
+        """y [M, N] bf16 += x [M, K] bf16 @ W^T in the GEMV's epilogue (dense_i8_rows, acc): each element becomes
+        bf16(y + bf16(x @ W^T)), what y.add_(self(x)) computes, without the add's kernel. Only where __call__ would run
+        the GEMV (gemv_ok); returns False (nothing done) when the kernel or the operands do not allow it."""
+        rows = getattr(_lib(), "dense_i8_rows", None)
+        M = x.shape[0] if x.dim() == 2 else -1
+        if rows is None or M < 1 or x.shape[1] != self.K or y.dtype != torch.bfloat16 or not y.is_contiguous() or \
+                tuple(y.shape) != (M, self.N) or not self.gemv_ok(M):
+            return False
+        if x.dtype != torch.bfloat16:
+            x = x.to(torch.bfloat16)
+        if not x.is_contiguous():
+            x = x.contiguous()
+        for r in range(0, M, ROWS):
+            r1 = min(M, r + ROWS)
+            rows(x[r:r1], self.q, self.s, y[r:r1], self.spw, 1, PDX)
+        return True
+
     def __call__(self, x: torch.Tensor, out: torch.Tensor = None) -> torch.Tensor:
         """y [M, N] bf16 (or out's dtype: bf16 / float32) = x [M, K] bf16 @ W^T."""
         if x.dtype != torch.bfloat16:
@@ -147,6 +178,12 @@ class I8W:
         if out is None:
             out = torch.empty((M, self.N), dtype=torch.bfloat16, device=x.device)
         m = _lib()
+        rows = getattr(m, "dense_i8_rows", None)
+        if rows is not None and ROWS > 8 and M > 8 and out.dtype == torch.bfloat16 and out.is_contiguous():
+            for r in range(0, M, ROWS):                       # up to ROWS rows per launch, as tiles of 8
+                r1 = min(M, r + ROWS)
+                rows(x[r:r1], self.q, self.s, out[r:r1], self.spw, 0, PDX)
+            return out
         for r in range(0, M, 8):                              # 1-8 rows per launch
             r1 = min(M, r + 8)
             y = out[r:r1] if r1 - r == M else out[r:r1]

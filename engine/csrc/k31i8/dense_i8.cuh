@@ -12,6 +12,9 @@ void dense_i8_gr(const at::Tensor& x, const at::Tensor& w8, const at::Tensor& sc
                  at::Tensor& ctr, int spw, Graph* graph, const DenseI8LR* lr = nullptr);
 void dense_i8(const at::Tensor& x, const at::Tensor& w8, const at::Tensor& scale, at::Tensor& y, at::Tensor& y32,
               at::Tensor& ctr, int64_t spw);
+// derpk31pro (K31_I8_ROWS): 1..32 rows in one launch, each row bit-equal to dense_i8's; acc = 1: y += the product
+void dense_i8_rows(const at::Tensor& x, const at::Tensor& w8, const at::Tensor& scale, at::Tensor& y, int64_t spw,
+                   int64_t acc, int64_t pdx);
 void dense_i8_lr(const at::Tensor& x, const at::Tensor& w8, const at::Tensor& scale, at::Tensor& y, at::Tensor& y32,
                  at::Tensor& ctr, int64_t spw, const at::Tensor& us, const at::Tensor& v, const at::Tensor& t,
                  const at::Tensor& modes);
