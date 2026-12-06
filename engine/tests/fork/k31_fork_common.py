@@ -55,7 +55,81 @@ def _ctl_early(src):
     return src.replace(anchor, block + "\n" + anchor)
 
 
-VARIANT_FUNCS = {"ctl-early": _ctl_early}
+STAMP_SLOTS = 32                # VARIANT=stamps: u64 words per CTA, globaltimer; the next 32 the same slots' clock64
+STAMP_NAMES = {0: "entry", 1: "dep wait done", 2: "dispatch sync in", 3: "dispatch sync out", 15: "dispatch done",
+               4: "A first task", 18: "A first L2 task", 23: "A last task", 5: "A done",
+               6: "B first task", 19: "B first L2 task", 24: "B last task", 7: "B done",
+               8: "MMA first task", 20: "MMA first L2 task", 25: "MMA last task", 9: "MMA done",
+               22: "scheduler done",
+               10: "epi first task", 21: "epi first L2 task", 11: "epi last task", 12: "epi grid sync in",
+               13: "epi grid sync out", 14: "combine done"}
+
+
+def _stamps(src):
+    """Instrumented copy for tests/fork/mm_stamps.py (never deployed): thread 0 of each warp role writes %globaltimer
+    and %clock64 at fixed points (STAMP_NAMES) into STAMP_SLOTS words per CTA at K31_STAMP_PTR (a device address the
+    test passes as DEFINES=K31_STAMP_PTR=0x...ULL; the buffer is zeroed before every call). Stores to a separate buffer
+    only: the kernel's own loads, stores and barriers are unchanged. 'first' / 'first L2' stamps fire once per CTA, 'last
+    task' is overwritten at every task start (the start of the CTA's last task), 'done' at the end of the role's code."""
+    def sub(old, new, count=1):
+        nonlocal src
+        assert src.count(old) == count, f"VARIANT stamps: {old[:60]!r} occurs {src.count(old)} times (expected {count})"
+        src = src.replace(old, new)
+
+    helper = ("#ifndef K31_STAMP_PTR\n#error \"VARIANT stamps needs DEFINES=K31_STAMP_PTR=<device address>\"\n#endif\n"
+              "__device__ __forceinline__ void k31_stamp(const unsigned sm, const unsigned slot) {\n"
+              "    unsigned long long t, c;\n"
+              "    asm volatile(\"mov.u64 %0, %%globaltimer;\" : \"=l\"(t));\n"
+              "    asm volatile(\"mov.u64 %0, %%clock64;\" : \"=l\"(c));\n"
+              "    volatile unsigned long long* p = reinterpret_cast<volatile unsigned long long*>(\n"
+              f"        static_cast<unsigned long long>(K31_STAMP_PTR)) + sm * {2 * STAMP_SLOTS}u;\n"
+              f"    p[slot] = t;\n    p[{STAMP_SLOTS}u + slot] = c;\n}}\n")
+    sub("#pragma once\n", "#pragma once\n" + helper)
+    sub("    const uint32_t lane_idx = ptx::get_lane_idx();\n",
+        "    const uint32_t lane_idx = ptx::get_lane_idx();\n    if (threadIdx.x == 0) k31_stamp(blockIdx.x, 0);\n")
+    sub("                       warp_idx == 0 and ptx::get_lane_idx() == 0);\n",
+        "                       warp_idx == 0 and ptx::get_lane_idx() == 0);\n"
+        "    if (threadIdx.x == 0) k31_stamp(blockIdx.x, 1);\n")
+    gs = ("        comm::grid_sync<kNumSMs, kDispatchGridSyncIndex>(\n            workspace, sm_idx, thread_idx,\n"
+          "            [=]() { ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx); }\n        );\n")
+    sub(gs, "        if (thread_idx == 0) k31_stamp(sm_idx, 2);\n" + gs + "        if (thread_idx == 0) k31_stamp(sm_idx, 3);\n")
+    gs = ("        comm::grid_sync<kNumSMs, kEpilogueGridSyncIndex>(\n            workspace, sm_idx, epilogue_thread_idx,\n"
+          "            [&]() { ptx::sync_aligned(kNumEpilogueThreads, kEpilogueFullBarrierIdx); }\n        );\n")
+    sub(gs, "        if (epilogue_thread_idx == 0) k31_stamp(sm_idx, 12);\n" + gs +
+        "        if (epilogue_thread_idx == 0) k31_stamp(sm_idx, 13);\n")
+    # the end of each role's branch (the next role's `else if`): dispatch, TMA-A, TMA-B, MMA (leader CTAs), scheduler
+    for nxt, cond, slot in (("    } else if (warp_idx == kNumDispatchWarps) {\n", "thread_idx == 0", 15),
+                            ("    } else if (warp_idx == kNumDispatchWarps + 1) {\n", "lane_idx == 0", 5),
+                            ("    } else if (warp_idx == kNumDispatchWarps + 2) {\n", "lane_idx == 0", 7),
+                            ("    } else if (warp_idx == kNumDispatchWarps + 3) {\n", "lane_idx == 0 and is_leader_cta", 9),
+                            ("    } else if (warp_idx >= kNumDispatchWarps + kNumMMANonEpilogueWarps) {\n",
+                             "lane_idx == 0 and is_leader_cta", 22)):
+        sub(nxt, f"        if ({cond}) k31_stamp(sm_idx, {slot});\n" + nxt)
+    # the task loops, in source order: TMA-A, TMA-B (8 spaces), MMA (12 spaces, leader CTAs), epilogue (8 spaces)
+    loop8 = "\n        while (scheduler.get_next_task(task_info)) {\n"
+    loop12 = "\n            while (scheduler.get_next_task(task_info)) {\n"
+    assert src.count(loop8) == 3 and src.count(loop12) == 1, (src.count(loop8), src.count(loop12))
+
+    def body(ind, cond, first, first_l2, last):
+        return (f"{ind}bool k31_f = true, k31_f2 = true;\n{ind}while (scheduler.get_next_task(task_info)) {{\n"
+                f"{ind}    if ({cond}) {{\n"
+                f"{ind}        if (k31_f) k31_stamp(sm_idx, {first});\n"
+                f"{ind}        if (k31_f2 and task_info.block_phase == sched::BlockPhase::Linear2) "
+                f"{{ k31_stamp(sm_idx, {first_l2}); k31_f2 = false; }}\n"
+                f"{ind}        k31_stamp(sm_idx, {last});\n{ind}    }}\n{ind}    k31_f = false;\n")
+    parts = src.split(loop8)
+    src = (parts[0] + "\n" + body("        ", "lane_idx == 0", 4, 18, 23) +
+           parts[1] + "\n" + body("        ", "lane_idx == 0", 6, 19, 24) +
+           parts[2] + "\n" + body("        ", "epilogue_thread_idx == 0", 10, 21, 11) + parts[3])
+    sub(loop12, "\n" + body("            ", "lane_idx == 0", 8, 20, 25))
+    # the end of the epilogue branch (after the combine), the kernel's last code
+    sub("        }\n    }\n#else\n    if (blockIdx.x == 0 and threadIdx.x == 0)\n",
+        "        }\n        if (epilogue_thread_idx == 0) k31_stamp(sm_idx, 14);\n    }\n#else\n"
+        "    if (blockIdx.x == 0 and threadIdx.x == 0)\n")
+    return src
+
+
+VARIANT_FUNCS = {"ctl-early": _ctl_early, "stamps": _stamps}
 
 
 def md5(path):
