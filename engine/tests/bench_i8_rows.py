@@ -89,7 +89,7 @@ def main():
             def new_acc(i):
                 q, s, spw = ws[i % C]
                 k31i8.dense_i8_rows(x, q, s, res, spw, 1, 1)
-            t = {"old": timed(old), "new": timed(new), "new_pdx2": timed(lambda i: new(i, 2)) if M > 8 else None,
+            t = {"old": timed(old), "new": timed(new), "new_pdx2": timed(lambda i: new(i, 2)),
                  "old_add": timed(old_add), "new_acc": timed(new_acc)}
             out.setdefault(key, {})[str(M)] = t
             f = lambda v: "   -  " if v is None else f"{v:6.1f}"     # noqa: E731

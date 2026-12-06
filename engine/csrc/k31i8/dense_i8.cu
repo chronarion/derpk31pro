@@ -1408,7 +1408,8 @@ void launch_rows_mt(const half* xp, const uint4* wp, const float* sp, __nv_bfloa
     at[1].id = cudaLaunchAttributeProgrammaticStreamSerialization; at[1].val.programmaticStreamSerializationAllowed = 1;
     cfg.gridDim = dim3(groups * CS); cfg.blockDim = dim3(WPB * 32); cfg.dynamicSmemBytes = 0; cfg.stream = stream;
     cfg.attrs = at; cfg.numAttrs = i8_pdl ? 2 : 1;
-    constexpr int MINB = MT > 1 ? 2 : 1;
+    // three blocks per SM (<= 80 registers) where that needs no spills (ptxas -v), else two (<= 128 registers)
+    constexpr int MINB = (PD * SPW <= 8 && (MT == 1 || (MT == 2 && SPW < 4))) ? 3 : 2;
     auto kernel = dense_i8_clm_kernel<SPW, PD, MT, MINB>;
     cuda_check(cudaLaunchKernelEx(&cfg, kernel, wp, sp, xp, yp, M, N, K, lead_pl, acc));
 }
@@ -1419,6 +1420,7 @@ void launch_rows(const half* xp, const uint4* wp, const float* sp, __nv_bfloat16
 {
     switch ((M + 7) / 8)
     {
+        case 1: launch_rows_mt<SPW, PD, 1>(xp, wp, sp, yp, M, N, K, acc, stream); break;   // (the deeper ring only)
         case 2: launch_rows_mt<SPW, PD, 2>(xp, wp, sp, yp, M, N, K, acc, stream); break;
         case 3: launch_rows_mt<SPW, PD, 3>(xp, wp, sp, yp, M, N, K, acc, stream); break;
         default: launch_rows_mt<SPW, PD, 4>(xp, wp, sp, yp, M, N, K, acc, stream); break;
@@ -1430,8 +1432,8 @@ void launch_rows(const half* xp, const uint4* wp, const float* sp, __nv_bfloat16
 
 // derpk31pro (K31_I8_ROWS): y [M, N] bf16 (= or, acc = 1, +=) x [M, K] bf16 @ dequant(w8, scale)^T for 1..32 rows in
 // one launch, each row bit-equal to dense_i8's (8-row launches): 1..8 rows run dense_i8_cl_kernel itself, more rows
-// dense_i8_clm_kernel; pdx = 1 or 2: the multi-tile kernel's weight ring depth as a multiple of dense_i8's (the same
-// bits either way)
+// dense_i8_clm_kernel; pdx = 2: dense_i8_clm_kernel at every row count with a weight ring twice as deep (more bytes in
+// flight per warp; the same bits)
 void dense_i8_rows
 (
     const at::Tensor& x,
@@ -1456,7 +1458,7 @@ void dense_i8_rows
     TORCH_CHECK(w8.numel() == (int64_t) N * K && scale.numel() == N, "dense_i8_rows: weight / scale size");
     TORCH_CHECK(pdx == 1 || pdx == 2, "dense_i8_rows: pdx 1 or 2");
     const int a = acc ? 1 : 0;
-    if (M <= 8)                              // one tile: dense_i8_cl_kernel itself (its scratch arguments are not
+    if (M <= 8 && pdx == 1)                  // one tile: dense_i8_cl_kernel itself (its scratch arguments are not
     {                                        // read on the cluster path: y stands in for them)
         if (spw == 4) launch<4, 2, __nv_bfloat16>(x, w8, scale, y, y, y, M, N, K, stream, nullptr, nullptr, a);
         else if (spw == 2) launch<2, 4, __nv_bfloat16>(x, w8, scale, y, y, y, M, N, K, stream, nullptr, nullptr, a);

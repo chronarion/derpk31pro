@@ -21,8 +21,9 @@ from . import flags
 
 _LIB: dict = {}
 CLIPS = (1.0, 0.95, 0.9, 0.85, 0.8)
-# K31_I8_ROWS: the most rows one GEMV launch takes (8 .. 32; 8 = 1.0-1.3's one launch per 8 rows); K31_I8_PDX=2: the
-# multi-row kernel's weight ring twice as deep (a timing knob: the same bits)
+# K31_I8_ROWS: the most rows one GEMV launch takes (8 .. 32; 8 = 1.0-1.3's one launch per 8 rows); K31_I8_PDX=2: every
+# call on the multi-row kernel with a weight ring twice as deep (more bytes in flight per warp; a timing knob, the same
+# bits)
 ROWS = max(8, min(32, int(os.environ.get("K31_I8_ROWS", "32") or 32)))
 PDX = 2 if os.environ.get("K31_I8_PDX", "1") == "2" else 1
 
@@ -179,7 +180,8 @@ class I8W:
             out = torch.empty((M, self.N), dtype=torch.bfloat16, device=x.device)
         m = _lib()
         rows = getattr(m, "dense_i8_rows", None)
-        if rows is not None and ROWS > 8 and M > 8 and out.dtype == torch.bfloat16 and out.is_contiguous():
+        if rows is not None and ((ROWS > 8 and M > 8) or PDX == 2) and out.dtype == torch.bfloat16 and \
+                out.is_contiguous():
             for r in range(0, M, ROWS):                       # up to ROWS rows per launch, as tiles of 8
                 r1 = min(M, r + ROWS)
                 rows(x[r:r1], self.q, self.s, out[r:r1], self.spw, 0, PDX)
