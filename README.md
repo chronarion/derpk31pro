@@ -5,13 +5,22 @@ answered right (average of three runs; Moonshot reports 94.2%, 186.5 of 198), at
 conversation and 111 for four at once, reading prompts at 3,200 to 4,100 tokens per second. A `fast` profile trades
 some of that closeness for over 100 tokens per second.
 
-**New in 1.3:** the engine no longer depends on how fast or how tuned your model drive is to start up, and it tells
-you when the drive slows it down. 1.2 could fail at start-up on a slow drive, or on a drive with Linux's stock
-read-ahead settings, while capturing CUDA graphs (issue #1). 1.3 moves no experts until start-up is over, reads expert
-records with O_DIRECT (whole records at once, whatever the host's settings), queues fewer reads on a slow drive,
-checks the drive at every start (a few seconds at most) and explains in the log what to do when it is slow (see
-[If the log warns about the model drive](#if-the-log-warns-about-the-model-drive)). On our drive that is also about
-2% faster than 1.2, with the same closeness. No store conversion or rebuild is needed.
+**New in 1.4:** `fast` reads prompts about two thirds faster; decoding is about as fast as 1.3. While the RTX PRO 6000
+works through a prompt chunk, the engine no longer adds experts to it; those additions used to hold up the RTX's share
+of the chunk. `fast` and `fast-nortx` also catch up with `default` and `nortx`: 8,192-token prompt chunks (1.1), packed
+scale factors (1.2; 4,200 to 4,400 more experts on the GPUs or in CPU memory) and the refitted averages. `fast` now
+reads prompts at 3,775 / 3,990 tokens per second at 32K / 128K tokens (1.3: 2,246 / 2,371, measured in the same hour),
+and long prompts come out slightly closer to the official model, not further. For decoding, the int8 layers now read
+each weight once per step even with four conversations in flight, and the GB300 copies experts in from CPU memory on
+twice as many of its processors: the engine takes 1.5 / 3.1 / 5.4% more steps per second with 1 / 2 / 4 conversations.
+In tokens per second `fast` decodes 101.9 / 139.3 / 181.4 (1.3: 105.4 / 141.8 / 175.7, one run each); tokens per second
+also move with how many drafted tokens are accepted, which varied more between these runs than the engine's gain. The
+decode changes compute the same bits as before. Upgrading: pull and run `./build.sh`; `fast` and `fast-nortx` now need
+the packed record store and the refitted average table, like `default` and `nortx` (see [Getting
+started](#getting-started)).
+
+**1.3:** the engine no longer depends on how fast or how tuned your model drive is to start up, and tells you when
+the drive slows it down (see [If the log warns about the model drive](#if-the-log-warns-about-the-model-drive)).
 
 **1.2:** the experts' scale factors are stored packed. That changes no computed bit but frees memory: about
 4,200 experts that used to get their average output now have a 2-bit copy or a place in GPU memory (see
@@ -49,11 +58,12 @@ MegaMoE, the expert kernel from DeepGEMM, which computes a whole expert layer in
 |---|---|---|---|
 | `default` (GB300 + RTX PRO 6000) | 74.6 / 94.0 / 110.6 tokens/s (1.3) | 3,231 / 3,709 tokens/s (1.3) | 186.3 (runs: 186, 185, 188; 1.0) |
 | `nortx` (GB300 alone) | 72.0 / 86.4 / 108.9 tokens/s (1.3) | 3,822 / 4,100 tokens/s (1.3) | 183 (one run of 1.1; 1.0: 187.0, runs 188, 186); 1.2: 3 of 3 long-reasoning spot checks |
-| `fast` (GB300 + RTX PRO 6000) | 103.4 / not measured / not measured | 2,138 / 2,164 tokens/s | not measured |
-| `fast-nortx` (GB300 alone) | 88.3 / not measured / not measured | 2,246 / 2,215 tokens/s | not measured |
+| `fast` (GB300 + RTX PRO 6000) | 101.9 / 139.3 / 181.4 tokens/s (1.4) | 3,775 / 3,990 tokens/s (1.4) | not measured |
+| `fast-nortx` (GB300 alone) | 88.3 / not measured / not measured (before 1.4) | 2,246 / 2,215 tokens/s (before 1.4) | not measured |
 
-Every profile serves up to four conversations of up to 262,144 tokens each (a 260,000-token prompt reads at about
-2,000 tokens/s with `fast`, and at over 3,300 with 1.1's prompt path on `nortx`).
+Every profile serves up to four conversations of up to 262,144 tokens each (a 260,000-token prompt reads at over
+3,300 tokens/s with 1.1's prompt path on `nortx`, which `fast` and `fast-nortx` also use since 1.4; at about 2,000
+with the settings `fast` had before).
 
 | how close (lower is closer) | writing its own answers: distance from the official model, 1 / 4 conversations at once | near-impossible tokens per 1,000 (4 at once) | confident mistakes per 1,000 (4 at once) | long answers stuck in a loop (4 at once) | KLD on fixed text, 32 / 512 samples (1 at a time) |
 |---|---|---|---|---|---|
@@ -64,6 +74,21 @@ Every profile serves up to four conversations of up to 262,144 tokens each (a 26
 | an early build of `fast` | 0.300 (4 at once) | 10.8 | 3.84 | 6 of 64 | 0.0896 / 0.0619 |
 | the official model, for scale | 0.003 | under 0.01 on science questions, up to 0.8 on chat | 0 | | 0 / 0 |
 
+- **What 1.4 re-measured:** `fast` against 1.3 on lil-bench in the same hour, one run each: decode 101.9 /
+  139.3 / 181.4 tokens/s at 1 / 2 / 4 conversations (1.3: 105.4 / 141.8 / 175.7; 42.00 engine steps per
+  second against 41.38 for one conversation), prompts 3,775 / 3,990 tokens/s at 32K / 128K (1.3: 2,246 /
+  2,371).
+  `default`, `nortx` and `fast-nortx` each started and answered two short questions right.
+  Their speed and closeness numbers are 1.3's. The decode changes were checked bit for bit: the int8 launches against
+  1.3's eight-row launches on every shape the engine uses, at 1 to 40 rows, inside CUDA graphs
+  (`engine/tests/test_i8_rows.py`), and the GB300's new expansion of the 2-bit codes byte for byte against the table it
+  replaces (`engine/tests/test_stager2.py`). The prompt change was checked for closeness on the 32 long-context
+  sequences (32,768 tokens each), with and without it in one server, each prompt following text of another kind, the
+  two settings alternated and paired by sequence: KLD x0.936 on the prompts' own text (the difference's 95% interval
+  -0.0026 to -0.0009) and x0.979 on the first 512 tokens after each prompt (-0.0013 to +0.0005), so slightly closer
+  on the prompt and the same after it. `fast`'s own closeness with its new maps and averages was not re-measured: in
+  earlier measurements the refitted averages lowered KLD by about 12% (`default`, in our reference runner) and the
+  packed scale factors by 5-7% (1.2, fixed-text screen); its rows in the closeness table are from before 1.4.
 - **What 1.3 re-measured:** `default`, one conversation, two starts per setting: 29.4 engine steps per second with
   O_DIRECT against 28.4 with buffered reads (1.2's reads: 28.7-28.8), KLD on the 32-conversation fixed-text screen
   0.0415 against 0.0417. With every record read slowed to one second on purpose, start-up without the fix failed and
@@ -111,7 +136,8 @@ Every profile serves up to four conversations of up to 262,144 tokens each (a 26
   the official model then judges every token it wrote. This catches rare, confident mistakes and damage that only
   appears under load, which KLD on fixed text does not see. The loop count comes from 72 longer answers (up to 32,768
   tokens). The `fast` rows were measured on 48 science questions only, which read closer than the full set (the early
-  build: 0.22 on them against 0.30 on all 120). See [Measuring what the engine writes](#measuring-what-the-engine-writes).
+  build: 0.22 on them against 0.30 on all 120), and with the settings `fast` had before 1.4. See
+  [Measuring what the engine writes](#measuring-what-the-engine-writes).
 - **KLD on fixed text** (lower is closer): how far the next-token probabilities are from the official model's on text
   the official model would write, read one conversation at a time. See [Measuring KLD](#measuring-kld).
 - **The early build** is `fast` before the decode split (see [Serving several conversations](#serving-several-conversations)):
@@ -145,6 +171,10 @@ engine/store/run_build_store.sh --format hi2-k2   # the 2-bit records of every e
 engine/k31.sh up                     # starts the server on 127.0.0.1:8113 (OpenAI-compatible API)
 ```
 
+**Upgrading from 1.3:** pull and run `./build.sh` (the int8 library changed). `fast` and `fast-nortx` now read the
+packed record store (`hi2-k2`) and the refitted average table, like `default` and `nortx`: if you have only run
+`fast`, convert the store as below and download `k31-fmeans.safetensors` (see the average-output tables below).
+
 **Upgrading from 1.1:** 1.2's `default` and `nortx` read a record store with packed scale factors (`hi2-k2`). Convert
 yours once; on XFS or Btrfs the new store shares the code bytes with the old one, so it takes minutes and about 22 GB:
 
@@ -155,11 +185,11 @@ docker run --rm --network none -v "$PWD/engine":/engine:ro -v /models/k31-hi2:/s
 ```
 
 Without reflinks the conversion copies the code bytes and needs about 650 GB more free space (`--require-reflink`
-stops instead of copying). The `fast` profiles read either store.
+stops instead of copying). Since 1.4 every profile needs the converted store.
 
 Without an RTX PRO 6000, start the `nortx` profile instead: `engine/k31.sh up nortx`. For more speed and less
-closeness, start `fast` (or `fast-nortx`): the earlier settings, which stage fewer picks. The first start takes several
-minutes: it reads the resident experts and up to 418 GB of 2-bit records into memory and compiles kernels.
+closeness, start `fast` (or `fast-nortx`): the same tiers with a policy that stages fewer picks. The first start takes
+several minutes: it reads the resident experts and up to 418 GB of 2-bit records into memory and compiles kernels.
 `engine/k31.sh down` stops it; `engine/k31.sh logs` shows the log.
 
 <details>
@@ -167,9 +197,9 @@ minutes: it reads the resident experts and up to 418 GB of 2-bit records into me
 
 Skipped picks are replaced by each expert's average output, from tables measured on held-out text and published on
 Hugging Face ([chronarion/derpk31pro-means](https://huggingface.co/chronarion/derpk31pro-means), 591 MB each).
-`default` and `nortx` use the refitted table (`k31-fmeans.safetensors`: each expert's average refitted on the picks
-that actually get it, weighted by how much each pick contributes to the layer's output; about 12% lower KLD in our
-reference runner); `fast` and `fast-nortx` use the first one (`k31-expert-means.safetensors`):
+Every profile uses the refitted table (`k31-fmeans.safetensors`: each expert's average refitted on the picks that
+actually get it, weighted by how much each pick contributes to the layer's output; about 12% lower KLD in our
+reference runner); `fast` and `fast-nortx` used the first one (`k31-expert-means.safetensors`) until 1.3:
 
 ```bash
 hf download chronarion/derpk31pro-means k31-fmeans.safetensors k31-expert-means.safetensors --local-dir /models/k31-means
@@ -183,21 +213,23 @@ picks then add nothing, which raises KLD. The first table can be rebuilt with th
 ## How it works
 
 Each of the model's 92 expert layers picks 16 of its 896 experts for every token, ranked by weight. Where each pick
-is computed depends on where that expert currently is. The default profile places the 82,432 experts like this:
+is computed depends on where that expert currently is. The `default` and `fast` profiles place the 82,432 experts like
+this:
 
 | Where | Experts | Per layer | Form | How a pick of it is computed |
 |---|---:|---:|---|---|
-| GPU memory | 9,390 (11%) | 46 to 378 | Moonshot's own MXFP4 | exactly as shipped, in one MegaMoE launch with the layer's other picks |
-| RTX PRO 6000 | 10,856 (13%) | 48 to 216 | 2-bit copies | on the RTX, while the GB300 runs MegaMoE; the GB300 adds the results in the kernel that finishes the layer |
-| CPU memory | 41,661 (51%) | 200 to 640 | 2-bit copies (387 GB) | copied into one of 128 shared staging rows on the GB300 and computed in the same MegaMoE launch |
-| Nowhere in memory | 20,525 (25%) | 0 to 602 | | skipped: the expert's average output, scaled by the pick's weight, stands in for it |
+| GPU memory | 9,530 (12%) | 46 to 378 | Moonshot's own MXFP4 | exactly as shipped, in one MegaMoE launch with the layer's other picks |
+| RTX PRO 6000 | 11,170 (14%) | 48 to 216 | 2-bit copies | on the RTX, while the GB300 runs MegaMoE; the GB300 adds the results in the kernel that finishes the layer |
+| CPU memory | 45,382 (55%) | 200 to 640 | 2-bit copies (387 GB) | copied into one of 128 shared staging rows on the GB300 and computed in the same MegaMoE launch |
+| Nowhere in memory | 16,350 (20%) | 0 to 602 | | skipped: the expert's average output, scaled by the pick's weight, stands in for it |
 
-Without the RTX (`nortx`), the band's experts move to CPU memory: 9,390 in GPU memory, 45,000 in CPU memory (418 GB),
-28,042 nowhere.
+Without the RTX (`nortx`, `fast-nortx`), the band's experts move to CPU memory: 9,792 in GPU memory, 49,020 in CPU
+memory (418 GB), 23,620 nowhere.
 
-Layers whose output matters more get more GPU memory (`engine/profiles/hbm-map-256k-final.json`, `band-map.json`,
-`bank-map-256k.json`). The GPU's share is what is left after the KV cache for one 262,144-token conversation (16 GiB)
-and the measured peak of reading a 4,096-token prompt chunk (which does not grow with the context), plus 2 GiB.
+Layers whose output matters more get more GPU memory (`engine/profiles/hbm-map-256k-final-sf6.json`,
+`band-map-k2.json`, `bank-map-256k-k2-sf6.json`). The GPU's share is what is left after the KV cache for one
+262,144-token conversation (16 GiB) and the measured peak of reading a prompt chunk (which does not grow with the
+context), plus 2 GiB.
 
 ### How experts are chosen for GPU memory
 
@@ -274,9 +306,10 @@ GPQA, at about 76 tokens/s for one conversation instead of about 103.
 
 ### Packed scale factors
 
-Since 1.2, `default` and `nortx` store the experts' scale factors packed. Every 32 of an expert's weights share a
-one-byte scale factor, a power of two. In this model the scale factors of one row of a weight matrix almost always
-take two or three neighbouring values, so they can be stored in far fewer bits without changing a single result:
+Since 1.2, `default` and `nortx` store the experts' scale factors packed (`fast` and `fast-nortx` since 1.4). Every
+32 of an expert's weights share a one-byte scale factor, a power of two. In this model the scale factors of one row
+of a weight matrix almost always take two or three neighbouring values, so they can be stored in far fewer bits
+without changing a single result:
 
 - A 2-bit copy keeps one base byte per row and 2 bits per scale factor; the 46 scale factors of the whole model that
   do not fit are listed exactly. A copy shrinks from 9.29 MB to 8.53 MB, so the same CPU memory holds 45,382 of them
@@ -355,7 +388,7 @@ one forward pass in milliseconds (steadier), and KLD on the 32-sequence screen (
 together; where a number covers a bundle, it says so. The KLD screen was made stricter part of the way (drafts accepted
 at the drafter's real rates instead of always): the same engine reads about 10% higher under it, so KLD numbers are
 compared only within one protocol. Most of this history built what are now the `fast` profiles; `default` and
-`nortx` add the staging policies, the refitted averages and the decode split described above.
+`nortx` add the staging policies described above.
 
 ### Speed
 
@@ -379,6 +412,8 @@ compared only within one protocol. Most of this history built what are now the `
 | **Fused sparse-attention kernels** | The DSA layers' small decode kernels (index key insert, index query quantization, cache insert, query padding, output gate) in three launches, bit-exact (`K31_DSA_FUSED`). | 18.0 to 5.4 us per DSA layer, 24 layers. |
 | **int8 latent down-projection** | The routed experts' shared down-projection on the int8 GEMV. | +1.8% steps per second. |
 | **Resident caps** | In the least sensitive layers a token's weaker picks get the expert's average even when the expert is in GPU memory, so MegaMoE reads fewer experts per step (`policy-joint15.json`). | 38.1 to 40.4 steps per second (+6%); the KLD it costs is in [Policies](#policies). |
+| **int8 layers take several conversations at once (1.4)** | The int8 GEMV took at most 8 rows per launch, so with two conversations in flight (10 rows) it read every weight twice and with four (20 rows) three times. It now takes up to 32 rows in one launch, as tiles of 8 rows that share one pass over the weights; each tile adds the same products in the same order as an 8-row launch did, so every row gets the same bits (`K31_I8_ROWS`). The routed experts' up-projection also adds the shared experts' output as it writes its result, with the same rounding (`K31_I8_ACC`). | Against 1.3 in the same hour (`fast`, two starts each): engine steps per second +0.8% with one conversation, +2.6% with two and +5.2% with four. |
+| **Copying experts in on more of the GPU (1.4)** | The GB300 copies a decode step's 2-bit experts from CPU memory on 48 of its processors instead of 24 (`K31_STAGER_SMS`; prompt chunks keep 24) and expands their codes with shifts and masks instead of a table (`K31_STAGER_SWAR`, the same bytes); the sparse-attention layers start their key projection beside the attention instead of after it (`K31_DSA_WKV_EARLY`, the same call). | Together +1.6% steps per second with one conversation, against the same tree without them in the same hour. |
 
 ### Reading prompts
 
@@ -391,7 +426,8 @@ compared only within one protocol. Most of this history built what are now the `
 | **GPU memory sized by the prompt's peak** | The memory peak of a 4,096-token chunk was measured per step (`K31_MEM_PEAK`); it does not grow with the context, so the resident experts fill what the KV cache, that peak and 2 GiB leave. | A 260,000-token prompt reads at about 2,000 tokens/s; 2.8 GiB stay free at the peak. |
 | **A memory allocator that reuses its blocks (1.1)** | PyTorch's expandable segments (`ALLOC_CONF=expandable_segments:True`): freed memory of any size is merged and reused. The default allocator kept blocks cached for one chunk shape that other shapes could not use. A load that returns PyTorch's cache every 32 layers keeps the start-up from running the GPU full. | 3.4 GiB more free memory at a prompt chunk's peak, which pays for everything below. |
 | **Copies ahead of the plan (1.1)** | Each layer's expert copies all go over the copy engine, two buffers deep, and the next layer's first copies start before its plan is known (`K31_PROMPT_SPEC`, `K31_PROMPT_CELANE=1.0`); changes in the meantime are caught when a copy's slot is claimed. | Together with the next row, below. Bit-identical output. |
-| **8,192-token chunks (1.1)** | Prompts in chunks of 8,192 tokens (`MAX_BATCHED`), with MegaMoE run in two 4,096-row slices so its buffer stays the same size (`K31_MEGAMOE_ROWS`). A new prompt's first chunk stays at 4,096 tokens, and its second too where that costs no extra pass (`K31_PROMPT_FIRST_CHUNK`), because the experts in GPU memory follow a prompt only at chunk boundaries: its first chunk runs on what the previous request left. | `default` 2,117 to 3,237 tokens/s at 32K and 2,163 to 3,587 at 128K (lil-bench, x1.53 / x1.66); `nortx` x1.64 / x1.85 on our prompt bench. Decode speed unchanged; on 32K-token prompts the KLD after the prompt x0.995, on the prompt's own rows x1.027. |
+| **8,192-token chunks (1.1; `fast` profiles 1.4)** | Prompts in chunks of 8,192 tokens (`MAX_BATCHED`), with MegaMoE run in two 4,096-row slices so its buffer stays the same size (`K31_MEGAMOE_ROWS`). A new prompt's first chunk stays at 4,096 tokens, and its second too where that costs no extra pass (`K31_PROMPT_FIRST_CHUNK`), because the experts in GPU memory follow a prompt only at chunk boundaries: its first chunk runs on what the previous request left. | `default` 2,117 to 3,237 tokens/s at 32K and 2,163 to 3,587 at 128K (lil-bench, x1.53 / x1.66); `nortx` x1.64 / x1.85 on our prompt bench. Decode speed unchanged; on 32K-token prompts the KLD after the prompt x0.995, on the prompt's own rows x1.027. |
+| **No new band entries while the RTX reads a prompt (1.4)** | While the RTX PRO 6000 computes a prompt chunk's band picks, the engine starts no new band entries; moving experts into GPU memory and refreshing the CPU-memory copies go on (`K31_BULK_RES_PAUSE=feed`). The entries had to share the RTX with the chunk's own requests, which then held up to 2.6 s of an 8,192-token chunk's 4.2 s; an expert waiting for its entry serves the chunk from CPU memory meanwhile. | How much depends on how much the band has to change: in one server on the development tree, 32K-token prompts at 1,924-1,974 tokens/s with the entries and 3,723 without; on fresh text of mixed kinds +4-5%. `fast` on lil-bench, with the 1.1 path above: 2,246 to 3,775 tokens/s at 32K and 2,371 to 3,990 at 128K (1.3 to 1.4). Closer, not further: KLD x0.936 on the prompts' own text, x0.979 after them. |
 
 ### KLD
 
@@ -509,10 +545,10 @@ overridden when starting (`K31_X=... engine/k31.sh up`).
 |---|---|---|
 | `DRAFT` (config.env), `DRAFTS` | the final DSpark drafter, 4 | the drafter and its draft tokens per step |
 | `KV_BYTES`, `MAXLEN` | 16 GiB, 262,144 | KV cache size and the longest conversation (one request at full length) |
-| `K31_REC_FMT`, `K31_SF6` | `hi2-k2`, on (`fast`: unset, off) | packed scale factors: the record store's format the maps are sized for (the engine refuses another), 6-bit scale codes for the experts in GPU memory |
-| `K31_HBM_MAP` | `hbm-map-256k-final-sf6.json` (`nortx`: `hbm-map-256k-final-sf6-nortx-plus262.json`; `fast`: `hbm-map-256k-final.json`; `fast-nortx`: `hbm-map-256k-final-nortx.json`) | experts kept in GPU memory per layer (9,530 in all; `nortx` 9,792; `fast`, `fast-nortx` 9,390) |
-| `K31_BAND_N`, `K31_BAND_MAP` | 118, `band-map-k2.json` (`fast`: `band-map.json`) | experts on the RTX per layer (11,170 in all; `fast` 10,856); 0 turns the RTX off |
-| `K31_BANK_MAP` | `bank-map-256k-k2-sf6.json` (`nortx`: `bank-map-nortx-k2-sf6.json`; `fast`: `bank-map-256k.json`; `fast-nortx`: `bank-map-nortx.json`) | 2-bit copies in CPU memory per layer (45,382; `nortx` 49,020; `fast` 41,661; `fast-nortx` 45,000; `bank-map.json`: 36,800 for hosts with less free memory) |
+| `K31_REC_FMT`, `K31_SF6` | `hi2-k2`, on | packed scale factors: the record store's format the maps are sized for (the engine refuses another), 6-bit scale codes for the experts in GPU memory |
+| `K31_HBM_MAP` | `hbm-map-256k-final-sf6.json` (`nortx`, `fast-nortx`: `hbm-map-256k-final-sf6-nortx-plus262.json`) | experts kept in GPU memory per layer (9,530 in all; `nortx`, `fast-nortx` 9,792) |
+| `K31_BAND_N`, `K31_BAND_MAP` | 118, `band-map-k2.json` | experts on the RTX per layer (11,170 in all); 0 turns the RTX off |
+| `K31_BANK_MAP` | `bank-map-256k-k2-sf6.json` (`nortx`, `fast-nortx`: `bank-map-nortx-k2-sf6.json`) | 2-bit copies in CPU memory per layer (45,382; `nortx`, `fast-nortx` 49,020; `bank-map.json`: 36,800 for hosts with less free memory, on the store without packed scale factors) |
 | `K31_POLICY` | `policy-stage8.json` (`nortx`: `policy-nortx-stage4.json`; `fast`: `policy-joint15.json`; `fast-nortx`: `policy-nortx-t92-allrows.json`) | staged ranks and resident caps per layer (see [Policies](#policies)) |
 | `K31_STAGE_ALL`, `K31_STAGE_ROWS` | on, 8,8,4,2,2 (`nortx`: 4,4,4,2,2; `fast`: none; `fast-nortx`: 4,4,2,1,1) | a staged expert serves all of its picks; per-row staging caps |
 | `K31_STAGE_CAP`, `K31_STAGE_SP`, `K31_STAGE_PRIOR` | 6, 8, 1,0.69,0.43,0.24,0.14 (`nortx`: 6, 4; `fast`: none) | at most this many copies staged per call; the ranks the staging plan considers; slots ordered by each row's chance of being accepted |
@@ -520,16 +556,19 @@ overridden when starting (`K31_X=... engine/k31.sh up`).
 | `K31_BAND_PRIOR` | 1,0.69,0.43,0.24,0.14 | the band's slots by each verify row's chance of being accepted |
 | `K31_PROMOTE`, `K31_BANK_PROMOTE` | 0.1, 0.08 | how fast GPU memory and the CPU-memory copies follow the conversation (per layer per token) |
 | `K31_HAND_FEED`, `K31_CREDIT_WEIGHTS` | 1, `credit-weights.json` | band slots refilled from CPU memory; adaptation speed weighted per layer |
-| `K31_CUT_MEAN` | `/means/k31-fmeans.safetensors` (`fast`, `fast-nortx`: `k31-expert-means.safetensors`) | the average substitute for skipped picks (empty: none) |
+| `K31_CUT_MEAN` | `/means/k31-fmeans.safetensors` | the average substitute for skipped picks (empty: none) |
 | `K31_DENSE_FMT` | int8 / FP8 / MXFP4 / W8A16 per layer kind | the dense layers' 8-bit forms |
 | `K31_DSA_FUSED` | on | the sparse-attention layers' small decode kernels fused (bit-exact) |
 | `K31_DRAFT_TOPP`, `K31_DRAFT_FULL_KV` | on, on | the request's top-p applied to the drafts; the drafter's KV as full attention |
-| `K31_I8_BIG_M_KERNEL`, `K31_W8A16_BIG_M`, `K31_PROMPT_CELANE`, `K31_DSA_ROW_SLICE` | on, on, 1.0 (`fast`: 0.75), on | the prompt path's big-row kernels, copy-engine lane and row slices (runtime flags: `engine/k31_engine/flags.py`) |
-| `MAX_BATCHED`, `K31_MEGAMOE_ROWS` | 8,192, 4,096 (`fast`: 4,096, off) | the prompt chunk; MegaMoE's rows per call (larger chunks run in slices) |
-| `ALLOC_CONF` | `expandable_segments:True` (`fast`: PyTorch's default) | PyTorch's GPU memory allocator settings |
-| `K31_PROMPT_SPEC`, `K31_PROMPT_EMPTY_CACHE` | on, on (`fast`: off) | copies ahead of the plan; PyTorch's cached blocks returned after each prompt chunk |
-| `K31_PROMPT_FIRST_CHUNK`, `K31_PROMPT_FIRST_ROWS`, `K31_PROMPT_FIRST_FREE` | 4096,4096, 4096,8192, on (`fast`: off) | a new prompt's first two chunks at 4,096 tokens, the second only where it costs no extra pass |
-| `K31_BAND_BULK_ROWS` | 8,192 (`fast`: 4,096) | the RTX's prompt calls, in rows |
+| `K31_I8_BIG_M_KERNEL`, `K31_W8A16_BIG_M`, `K31_PROMPT_CELANE`, `K31_DSA_ROW_SLICE` | on, on, 1.0, on | the prompt path's big-row kernels, copy-engine lane and row slices (runtime flags: `engine/k31_engine/flags.py`) |
+| `MAX_BATCHED`, `K31_MEGAMOE_ROWS` | 8,192, 4,096 | the prompt chunk; MegaMoE's rows per call (larger chunks run in slices) |
+| `ALLOC_CONF` | `expandable_segments:True` | PyTorch's GPU memory allocator settings |
+| `K31_PROMPT_SPEC`, `K31_PROMPT_EMPTY_CACHE` | on, on | copies ahead of the plan; PyTorch's cached blocks returned after each prompt chunk |
+| `K31_PROMPT_FIRST_CHUNK`, `K31_PROMPT_FIRST_ROWS`, `K31_PROMPT_FIRST_FREE` | 4096,4096, 4096,8192, on | a new prompt's first two chunks at 4,096 tokens, the second only where it costs no extra pass |
+| `K31_BAND_BULK_ROWS` | 8,192 | the RTX's prompt calls, in rows |
+| `K31_BULK_RES_PAUSE` | `feed` | while the RTX reads a prompt chunk, no new band entries (`bank`, `swaps`: no CPU-memory refreshes, no moves into GPU memory; empty: none paused); a runtime flag (1.4) |
+| `K31_I8_ROWS`, `K31_I8_ACC` | 32, on | the most rows one int8 launch takes (8: 1.3's launches; the same bits either way); the routed up-projection adds the shared experts' output in its own kernel (1.4) |
+| `K31_STAGER_SMS`, `K31_STAGER_SMS_EAGER`, `K31_STAGER_SWAR`, `K31_DSA_WKV_EARLY` | 48, 24, on, on | processors copying a decode step's CPU-memory experts (prompt chunks: 24); the codes expanded by shifts and masks (the same bytes); the sparse-attention key projection beside the attention (1.4) |
 | `K31_ODIRECT` | on | expert records are read with O_DIRECT (whole records at once, no page cache); off, or where the file system refuses it, buffered reads that ask for every 128 KiB piece at once (`K31_READ_PIECE_KB`), so the host's read-ahead settings do not matter |
 | `K31_STORE_CHECK`, `K31_STORE_CHECK_S` | on, 3.5 | the drive check at start and its time limit in seconds; `K31_STORE_NOTE_GBS`, `K31_STORE_WARN_GBS`, `K31_STORE_WARN_MS` (6, 3, 15) set when the log speaks up |
 | `K31_READ_LAG_S`, `K31_CAPTURE_DRAIN_S` | 0.25, 120 | reads in flight are limited so a promotion lands within about this long on a slow drive; how long start-up waits for reads still in flight before CUDA graph capture |
@@ -537,7 +576,8 @@ overridden when starting (`K31_X=... engine/k31.sh up`).
 Other `K31_*` switches in `engine/k31_engine` (deferral, the CPU-memory ring for band entries, other dense formats,
 pre-staging, the Grace pool, timing and checks) are experiments left off by default; each is described where it is
 read. The `nortx` profile (`engine/profiles/nortx.env`) changes the band, bank, map and policy settings above. The
-1.1 prompt settings live in `engine/profiles/prompt8k.env`, which `default` and `nortx` include.
+1.1 prompt settings live in `engine/profiles/prompt8k.env`, which every profile includes (`fast` and `fast-nortx`
+since 1.4); `engine/profiles/fast.env` holds the settings every profile starts from.
 </details>
 
 ## Measuring KLD
