@@ -1508,6 +1508,7 @@ def _bind(runner) -> None:
         from .residency import Residency
         _RES.append(Residency(LAYERS, NATIVE, PROMOTE, PROMOTE_WORKERS, dev, _write_expert, HI2, layout,
                               bank_promote=BANK_PROMOTE))
+        _RES[0].bulk_mode = lambda: _BULK[0] is not None and bool(_BULK[0].mode)   # K31_BULK_RES_PAUSE (residency.py)
         n_lo = sum(os.path.exists(os.path.join(HI2, f"L{i:02d}.lo2")) for i in LAYERS)
         _LOG(f"residency: promotions {'by merge of hi2 + lo2 records' if n_lo == len(LAYERS) else f'by merge in {n_lo} of {len(LAYERS)} layers, else from the official shards'}")
     rows = sum(st.S for st in LAYERS.values())

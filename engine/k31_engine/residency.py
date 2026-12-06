@@ -46,6 +46,13 @@ BAND_SWAP = os.environ.get("K31_BAND_SWAP", "0") == "1"
 # entrant's freed bank slot (a refill from NVMe), so the band holds the experts just under the native set and the bank
 # the tier below. Needs the sidecar's command ring (created for K31_BAND_SWAP or K31_BAND_FEED).
 BAND_FEED = float(os.environ.get("K31_BAND_FEED", "0") or 0)
+# K31_BULK_RES_PAUSE (runtime flag, flags.py; empty = off): while the RTX band is parked for bulk requests (a prompt
+# step is being read: hook sets bulk_mode to band.Bulk's mode), the ticks start none of the listed kinds of new work:
+# "feed" (score-fed band entries, and the bank refills that follow acknowledged entries), "bank" (bank refills),
+# "swaps" (promotions into HBM rows). Their credit keeps accruing to its usual cap, work in flight lands as before, and
+# decode ticks are unchanged: the tiers still follow the conversation, a little later. During a prompt the RTX reads the
+# chunk's band picks (~42% of an 8K step waits for it: W2 / PA, 12-06) while the feed enters records into the same
+# band and the refills and promotions read the record store (~50 ms per record then, ~13 ms at decode).
 BAND_FEED_MARGIN = float(os.environ.get("K31_BAND_FEED_MARGIN", "1.1"))
 BAND_SWAP_FLIGHT = int(os.environ.get("K31_BAND_SWAP_FLIGHT", "64"))
 # K31_PROMOTE_BAND_MARGIN: a band member (served on time from the RTX) is promoted to HBM only if it
@@ -433,6 +440,15 @@ class Residency:
         return cap_p, cap_b
 
     # ------------------------------------------------------------------------------------------------- tick
+    def _paused(self) -> tuple:
+        """K31_BULK_RES_PAUSE's kinds of work while the band serves bulk requests (else nothing paused)."""
+        mode = getattr(self, "bulk_mode", None)
+        if mode is None or not mode():
+            return ()
+        from . import flags
+        v = flags.get("K31_BULK_RES_PAUSE", "")
+        return tuple(x.strip() for x in v.split(",") if x.strip()) if v else ()
+
     def tick(self, tokens: int = 1):
         if self.hold:
             return
@@ -634,10 +650,13 @@ class Residency:
                 self.eager_tokens = 0
                 self.n_acc += ntok
         t = self._lap("scores", t)
+        pause = self._paused()                    # K31_BULK_RES_PAUSE: kinds of new work held while a prompt is read
+        if pause:
+            self.n_paused = getattr(self, "n_paused", 0) + 1
         jobs = []
         if scores is not None and self.P > 0:                                   # 3. swaps, all layers at once
             self.credit = np.minimum(self.credit + self.P * ntok * self.cw, np.maximum(1.0, self.P * ntok * self.cw) + 1.0)
-            for _ in range(min(4, int(self.credit.max()))):             # up to 4 swaps per layer per tick
+            for _ in range(0 if "swaps" in pause else min(4, int(self.credit.max()))):   # up to 4 swaps per layer
                 n0 = len(jobs)
                 self._swaps_all(scores, upd, jobs)
                 if len(jobs) == n0:
@@ -647,12 +666,12 @@ class Residency:
         if scores is not None and self.PB > 0 and self.G:                       # 3b. bank refills, all layers
             self.bcredit = np.minimum(self.bcredit + self.PB * ntok * self.cw,
                                       np.maximum(1.0, self.PB * ntok * self.cw) + 1.0)
-            for _ in range(min(4, int(self.bcredit.max()))):
+            for _ in range(0 if "bank" in pause else min(4, int(self.bcredit.max()))):
                 n0 = len(bjobs)
                 self._bank_swaps(scores, bupd, bjobs)
                 if len(bjobs) == n0:
                     break
-        if self.feed_bjobs:                            # victims of acked band entries take the entrants' bank slots
+        if self.feed_bjobs and "feed" not in pause:    # victims of acked band entries take the entrants' bank slots
             room = 3 * self._caps()[1] - len(self.bank_flight) - len(bjobs)   # their own budget beside the
             self.n_feed_drop += max(0, len(self.feed_bjobs) - max(room, 0))   # policy's; the rest keep no record
             for j, e, slot in self.feed_bjobs[:max(room, 0)]:
@@ -671,7 +690,7 @@ class Residency:
         if scores is not None and BAND_FEED > 0 and self.band_cmd is not None:   # 3c. score-fed band entries
             self.fcredit = np.minimum(self.fcredit + BAND_FEED * ntok * self.cw,
                                       np.maximum(1.0, BAND_FEED * ntok * self.cw) + 1.0)
-            for _ in range(min(2, int(self.fcredit.max()))):
+            for _ in range(0 if "feed" in pause else min(2, int(self.fcredit.max()))):
                 n0 = len(self.band_wait)
                 self._band_feed(scores, band_upd)
                 if len(self.band_wait) == n0:
@@ -1022,6 +1041,8 @@ class Residency:
             msg += f", {sw}"
         if self.n_feed_drop:
             msg += f", {self.n_feed_drop} feed refills skipped (in-flight cap)"
+        if getattr(self, "n_paused", 0):
+            msg += f", {self.n_paused} ticks held new work while the band served bulk requests (K31_BULK_RES_PAUSE)"
         if self.n_read_err:
             msg += f", {self.n_read_err} failed reads"
         from .hook import _DEF
