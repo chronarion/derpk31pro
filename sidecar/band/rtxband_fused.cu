@@ -34,6 +34,32 @@ __device__ __forceinline__ void pdl_enter() {
   asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 }
 
+// Test-only builds (-DK31_QSEND_STAMPS, tests/test_qsend.py): the GB300's timer at the steps of each send variant,
+// into a ring of QS_RING sends per variant (rtxband_fused_stamps). Points: 0 start, 1 plan done, 2 rows quantized
+// (variants 1 / 2: in shared memory), 3 rows' stores issued, 4 stores visible (fences done), 5 tag published. Without
+// the macro the stamps compile to nothing.
+#ifdef K31_QSEND_STAMPS
+constexpr int QS_RING = 256, QS_PTS = 8;
+__device__ unsigned long long g_qs_stamps[3][QS_RING][QS_PTS];
+__device__ unsigned int g_qs_next[3];
+#define QS_DECL __shared__ unsigned long long* qs_row;
+#define QS_BEGIN(v)                                                                           \
+  do {                                                                                        \
+    if (threadIdx.x == 0) {                                                                   \
+      qs_row = g_qs_stamps[v][atomicAdd(&g_qs_next[v], 1u) % QS_RING];                        \
+      for (int qs_i = 1; qs_i < QS_PTS; qs_i++) qs_row[qs_i] = 0;                             \
+      qs_row[0] = globaltimer();                                                              \
+    }                                                                                         \
+  } while (0)
+#define QS_AT(i) do { if (threadIdx.x == 0) qs_row[i] = globaltimer(); } while (0)
+#define QS_SYNC_AT(i) do { __syncthreads(); QS_AT(i); } while (0)
+#else
+#define QS_DECL
+#define QS_BEGIN(v) do {} while (0)
+#define QS_AT(i) do {} while (0)
+#define QS_SYNC_AT(i) do {} while (0)
+#endif
+
 struct FusedArgs {
   uint8_t* seg;
   GbState* st;
@@ -156,8 +182,23 @@ __global__ void __launch_bounds__(THREADS) band_plan_hint(const FusedArgs a) {
   if (n_exp > 0) bandgb::hint_body(a.seg, a.st, hint_s);   // uniform branch: n_exp is the same in every thread
 }
 
-__global__ void __launch_bounds__(THREADS) band_qsend(const FusedArgs a) {
+// K31_BAND_QSEND (1.5, A1): VAR 0 is band_qsend as it was (each 32-input block's eight 4-byte words and its code byte
+// stored straight into the request slot in host memory: ~5,000 stores for 5 rows, each its own C2C write); VAR 1 and
+// 2 quantize the rows into shared memory first (the same bytes in the same layout) and then write them out in large
+// pieces: VAR 1 with 16-byte stores by every thread (~1,200 for 5 rows), VAR 2 with one bulk copy per row
+// (cp.async.bulk from shared memory, one thread). The plan, the call header, the fences and the tag are the same.
+__device__ __forceinline__ void bulk_store_row(void* gdst, const void* ssrc, uint32_t bytes) {
+  const uint32_t s = static_cast<uint32_t>(__cvta_generic_to_shared(ssrc));
+  asm volatile("cp.async.bulk.global.shared::cta.bulk_group [%0], [%1], %2;"
+               :: "l"(__cvta_generic_to_global(gdst)), "r"(s), "r"(bytes) : "memory");
+}
+
+template <int VAR>
+__device__ __forceinline__ void band_qsend_t(const FusedArgs& a) {
   pdl_enter();
+  QS_DECL
+  QS_BEGIN(VAR);
+  __shared__ __align__(128) uint8_t rows_s[VAR == 0 ? 16 : MT * ROW_IN];   // VAR 1 / 2: the rows, as in the slot
   __shared__ int e_s[NPMAX], b_s[NPMAX], f_s[NPMAX], p_s[NPMAX];
   __shared__ float w_s[NPMAX], sc_s[NPMAX];
   __shared__ __align__(16) int call_s[CALL_INTS];
@@ -222,8 +263,10 @@ __global__ void __launch_bounds__(THREADS) band_qsend(const FusedArgs a) {
     }
     atomicAdd(a.stats + 0, served); atomicAdd(a.stats + 1, past); atomicAdd(a.stats + 2, all);
   }
+  QS_AT(1);
   if (n_exp == 0) {                    // no band expert in this call: nothing goes out (the finish sees tag 0)
     if (tid == 0) a.st->tag = 0;
+    QS_AT(5);
     return;
   }
   if (tid == 0) {
@@ -241,6 +284,7 @@ __global__ void __launch_bounds__(THREADS) band_qsend(const FusedArgs a) {
   uint8_t* rq = a.seg + OFF_REQ + (seq % NSLOT) * REQ_BYTES;
   if (tid < CALL_BYTES / 16)
     reinterpret_cast<uint4*>(rq + REQ_CALL)[tid] = reinterpret_cast<const uint4*>(call_s)[tid];
+  uint8_t* const rows_dst = VAR == 0 ? rq + REQ_ROWS : rows_s;
   for (int blk = tid; blk < T * (H / 32); blk += THREADS) {   // MXFP8 rows, 32 inputs per thread and turn
     const int g = blk / (H / 32), b = blk % (H / 32);
     const uint4* xp = reinterpret_cast<const uint4*>(a.x + (size_t)g * H + b * 32);
@@ -260,7 +304,7 @@ __global__ void __launch_bounds__(THREADS) band_qsend(const FusedArgs a) {
     for (int i = 0; i < 32; i++) amax = fmaxf(amax, fabsf(v[i]));
     const int code = max((int)((__float_as_uint(amax) + 0x1FFFFFu) >> 23) - 8, 0);
     const float inv = __uint_as_float((uint32_t)(254 - code) << 23);
-    uint8_t* row = rq + REQ_ROWS + (size_t)g * ROW_IN;
+    uint8_t* row = rows_dst + (size_t)g * ROW_IN;
     const int k0 = b * 32, base = (k0 / 128) * 128 + ((k0 % 128) / 32) * 8;
 #pragma unroll
     for (int h = 0; h < 2; h++)
@@ -274,14 +318,49 @@ __global__ void __launch_bounds__(THREADS) band_qsend(const FusedArgs a) {
       }
     row[H + b] = (uint8_t)code;
   }
-  fence_sys();
-  __syncthreads();
+  if constexpr (VAR == 0) {
+    QS_SYNC_AT(3);
+    fence_sys();
+    __syncthreads();
+    QS_AT(4);
+  } else if constexpr (VAR == 1) {     // the rows out of shared memory in 16-byte stores
+    __syncthreads();
+    QS_AT(2);
+    const int n16 = T * (ROW_IN / 16);
+    const uint4* src = reinterpret_cast<const uint4*>(rows_s);
+    uint4* dst = reinterpret_cast<uint4*>(rq + REQ_ROWS);
+    for (int i = tid; i < n16; i += THREADS) dst[i] = src[i];
+    QS_SYNC_AT(3);
+    fence_sys();
+    __syncthreads();
+    QS_AT(4);
+  } else {                             // one bulk copy per row: the shared-memory writes made visible to the async
+    asm volatile("fence.proxy.async.shared::cta;" ::: "memory");   // proxy, the header's stores fenced by their
+    if (tid < CALL_BYTES / 16) fence_sys();                         // threads, then thread 0 copies, waits for the
+    __syncthreads();                                                // copies' writes and fences them before the tag
+    QS_AT(2);
+    if (tid == 0) {
+      for (int g = 0; g < T; g++)
+        bulk_store_row(rq + REQ_ROWS + (size_t)g * ROW_IN, rows_s + (size_t)g * ROW_IN, ROW_IN);
+      asm volatile("cp.async.bulk.commit_group;" ::: "memory");
+      QS_AT(3);
+      asm volatile("cp.async.bulk.wait_group 0;" ::: "memory");
+      asm volatile("fence.proxy.async.global;" ::: "memory");
+      fence_sys();
+      QS_AT(4);
+    }
+  }
   if (tid == 0) {
     const unsigned long long tag = make_tag(seq, (uint32_t)a.layer, (uint32_t)T);
     st_release_sys_u64(a.seg + OFF_DOOR + DOOR_REQ + 8 * (seq % NSLOT), tag);
     a.st->seq = seq; a.st->tag = tag; a.st->t_pub = globaltimer();
+    QS_AT(5);
   }
 }
+
+__global__ void __launch_bounds__(THREADS) band_qsend(const FusedArgs a) { band_qsend_t<0>(a); }
+__global__ void __launch_bounds__(THREADS) band_qsend_v1(const FusedArgs a) { band_qsend_t<1>(a); }
+__global__ void __launch_bounds__(THREADS) band_qsend_v2(const FusedArgs a) { band_qsend_t<2>(a); }
 
 __global__ void __launch_bounds__(THREADS) band_finish_bf16(const FusedArgs a) {
   pdl_enter();
@@ -475,6 +554,29 @@ int rtxband_fused_hint(const RtxBandFused* a, void* stream) {
 int rtxband_fused_qsend(const RtxBandFused* a, void* stream) {
   return launch_pdl(band_qsend, *reinterpret_cast<const FusedArgs*>(a), (cudaStream_t)stream);
 }
+
+// K31_BAND_QSEND (1.5): the send in variant 0 (band_qsend), 1 or 2 (rows through shared memory; band_qsend_t)
+int rtxband_fused_qsend_v(const RtxBandFused* a, void* stream, int variant) {
+  const FusedArgs& f = *reinterpret_cast<const FusedArgs*>(a);
+  if (variant == 1) return launch_pdl(band_qsend_v1, f, (cudaStream_t)stream);
+  if (variant == 2) return launch_pdl(band_qsend_v2, f, (cudaStream_t)stream);
+  return launch_pdl(band_qsend, f, (cudaStream_t)stream);
+}
+
+#ifdef K31_QSEND_STAMPS
+// test-only builds: copies the stamps ([3][ring][points] uint64, GB300 timer ns; 0 = point not reached) to host and
+// clears them; ring and points get the sizes
+int rtxband_fused_stamps(void* host, int* ring, int* pts) {
+  static unsigned long long zero[3][QS_RING][QS_PTS];
+  const unsigned int zn[3] = {0, 0, 0};
+  *ring = QS_RING; *pts = QS_PTS;
+  cudaError_t e = cudaDeviceSynchronize();
+  if (e == cudaSuccess) e = cudaMemcpyFromSymbol(host, g_qs_stamps, sizeof(zero));
+  if (e == cudaSuccess) e = cudaMemcpyToSymbol(g_qs_stamps, zero, sizeof(zero));
+  if (e == cudaSuccess) e = cudaMemcpyToSymbol(g_qs_next, zn, sizeof(zn));
+  return (int)e;
+}
+#endif
 
 int rtxband_fused_finish(const RtxBandFused* a, void* stream) {
   return launch_pdl(band_finish_bf16, *reinterpret_cast<const FusedArgs*>(a), (cudaStream_t)stream);

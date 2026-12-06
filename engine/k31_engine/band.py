@@ -364,6 +364,14 @@ class Fused:
         if self.has_hint:
             self.lib.rtxband_fused_hint.argtypes = [ctypes.POINTER(_Fused), ctypes.c_void_p]
         self.lib.rtxband_fused_pdl(1 if os.environ.get("K31_PDL", "0") == "1" else 0)   # opt-in, as w8a16 / unitk
+        # K31_BAND_QSEND (1.5): the send's variant (rtxband_fused_qsend_v; 0 = band_qsend as before): 1 = the rows
+        # quantized into shared memory, then 16-byte stores into the request slot; 2 = one bulk copy per row. The same
+        # bytes in the same places (tests/test_qsend.py)
+        self.qsend_v = int(os.environ.get("K31_BAND_QSEND", "0") or 0)
+        if self.qsend_v:
+            if not hasattr(self.lib, "rtxband_fused_qsend_v"):
+                raise RuntimeError(f"K31_BAND_QSEND={self.qsend_v}: {lib} has no send variants (rebuild it)")
+            self.lib.rtxband_fused_qsend_v.argtypes = [ctypes.POINTER(_Fused), ctypes.c_void_p, ctypes.c_int]
         self.gb = gb
         self.has_prior = hasattr(self.lib, "rtxband_fused_prior")     # B1: builds that read prior / prior_on
         self.lib_path = lib
@@ -405,7 +413,9 @@ class Fused:
                                stats.data_ptr() if stats is not None else None, T, layer & 0xFF,
                                flags | (((cap & 0xFF) << 16) if 0 < cap < MAXE else 0), sf_min, SITU_ALPHA, SITU_BETA,
                                0, served.data_ptr() if served is not None else None))
-        rc = self.lib.rtxband_fused_qsend(ctypes.byref(a), ctypes.c_void_p(torch.cuda.current_stream().cuda_stream))
+        stream = ctypes.c_void_p(torch.cuda.current_stream().cuda_stream)
+        rc = self.lib.rtxband_fused_qsend_v(ctypes.byref(a), stream, self.qsend_v) if self.qsend_v else \
+            self.lib.rtxband_fused_qsend(ctypes.byref(a), stream)
         if rc != 0:
             raise RuntimeError(f"K31 band: fused send launch failed ({rc})")
 
