@@ -2,7 +2,8 @@
 # Build every native library from source inside the vLLM kimi-k31 image (its CUDA 13 nvcc); nothing is installed on
 # the host. Outputs (all git-ignored):
 #   engine/band/    the engine's libraries (GB300, sm_103a): librtxband_gb300.so, libbandhost.so, libbandbulk.so,
-#                   librtxband_fused_v4.so (the fused band send / finish), libk31route.so, k31i8.so (int8 GEMV),
+#                   librtxband_fused_v4.so and librtxband_fused_j.so (the same build: the fused band send / finish,
+#                   and since 1.5 a decode batch's band calls in one send and one finish), libk31route.so, k31i8.so,
 #                   libcpustage.so (the Grace pool, g++; build/pool/ gets its self-test and benches),
 #                   liblate.so (the late tier's send / landing, K31_LATE)
 #   build/sidecar/  the RTX band sidecar's libraries: librtxband.so, librtxband_svc.so (RTX PRO 6000, sm_120a; and
@@ -22,6 +23,7 @@ sidecar/build.sh all /repo/build/sidecar
 cp build/sidecar/librtxband_gb300.so build/sidecar/libbandhost.so engine/band/
 echo "fused band kernels"
 nvcc -O3 -std=c++17 $GB -shared -Xcompiler -fPIC -o engine/band/librtxband_fused_v4.so sidecar/band/rtxband_fused.cu
+cp engine/band/librtxband_fused_v4.so engine/band/librtxband_fused_j.so   # the name the profiles use since 1.5
 echo "router"
 nvcc -O3 -std=c++17 $GB -shared -Xcompiler -fPIC -o engine/band/libk31route.so engine/k31_engine/csrc/k31route.cu
 echo "late tier (K31_LATE)"
