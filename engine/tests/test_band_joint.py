@@ -9,7 +9,7 @@ send and finish (band_qsend / band_finish_bf16, one call at a time), on a fake m
   2. Finishes on fake results (rows, status added / error / empty flag, a missing result = timeout, the service down),
      with msum + rstd (v4), rstd alone and neither: out and the RMSNorm statistic bit for bit against the library's
      band_finish_bf16 of each block in turn (its tag in the state; both add the statistic's partial sums in a fixed
-     order since 1.6), the statuses per block and the state's counters (added, timeouts, errors, empty, down, lost, idx)
+     order since 1.5), the statuses per block and the state's counters (added, timeouts, errors, empty, down, lost, idx)
      equal.
   3. Deadlines as today's finishes one after the other: call j's 60-us window opens when call j - 1 is done, so with
      every result missing call j gives up ~60 (j + 1) us after the finish started and an empty call takes no window

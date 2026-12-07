@@ -1,4 +1,4 @@
-"""1.6, K: designs C1 and C3 of Fable round 15 as a compile-time build. The K build of the MegaMoE fork's headers
+"""1.5, K: designs C1 and C3 as a compile-time build. The K build of the MegaMoE fork's headers
 (overlay/megamoe_k31_k: v1.4's headers plus C1's and C3's blocks; k31.sh mounts it only with one of the flags below)
 reads the layer's extension block (k31x in its impls header), one per MoE layer, after the layer's clone table and the
 table's tail (control words 14-15 point at the table; sf6rows.attach allocates it with room for this block only when a

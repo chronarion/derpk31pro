@@ -1,4 +1,4 @@
-"""CPU check of K31_J0 (hook._joint_moe, Fable round 16's J0), no GPU: level 2's joint MoE section run with stand-ins
+"""CPU check of K31_J0 (hook._joint_moe), no GPU: level 2's joint MoE section run with stand-ins
 for CUDA streams and events (every launch, record and wait logged with its stream) and for the kernels (the band send,
 unitk's plan, the stagers, the cut-mean sums, MegaMoE, the band finish), once with J0 off and once on:
   1. with the band (2 and 4 verify blocks, the cut-mean on and off): the J0 run's log is the off run's log with one

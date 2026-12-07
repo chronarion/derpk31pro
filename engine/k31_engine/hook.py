@@ -307,11 +307,11 @@ JOINT_CHECK = int(os.environ.get("K31_DECODE_JOINT_CHECK", "0") or 0)
 # call, the records staged, the records another block of the call stages too, and the distinct rows MegaMoE reads
 # against the sum of the blocks' own; logged every 2,000 steps.
 JOINT_STAT = os.environ.get("K31_DECODE_JOINT_STAT", "0") == "1"
-# K31_J0=1 (1.6, Fable round 16's J0, J's kill test; off by default): level 2's one MegaMoE call waits for the band
+# K31_J0=1 (1.5, the first step of J; off by default): level 2's one MegaMoE call waits for the band
 # stream's sends of all its blocks (main.wait_event(band_ev) before the call), so no send is left to start after
 # MegaMoE's blocks have taken every SM. Nothing else changes: the same sends, plans, stagers, finishes and bits.
 J0 = os.environ.get("K31_J0", "0") == "1"
-# K31_BAND_J=1 (1.6, Fable round 16's J; off by default; needs a band library with the joint kernels, e.g.
+# K31_BAND_J=1 (1.5; off unless set, as fast.env does; needs a band library with the joint kernels, e.g.
 # K31_BAND_FUSED_LIB=librtxband_fused_j.so): level 2's band calls go out in one send launch (block j = verify block
 # j's send: the same plan, bytes and tag protocol, seq = the state's + 1 + j), MegaMoE waits for it (as K31_J0), one
 # cut-mean launch takes all rows (the served flags row by row), and one finish launch adds every block's rows (call j's
@@ -1416,11 +1416,11 @@ def _bind(runner) -> None:
         sf6rows.check_fork(os.path.dirname(os.path.abspath(_import_deep_gemm().__file__)))
         _LOG("K31_SF6: expert rows with 6-bit scale codes (17,289,216 B per row instead of 17,547,264)")
     from . import k31x
-    if k31x.env_flags():                                 # 1.6, K: C1 / C3 are compiled into the K build only
+    if k31x.env_flags():                                 # 1.5, K: C1 / C3 are compiled into the K build only
         if not SF6:
             raise RuntimeError("K31_MM_ALLT / K31_MM_FEW_COMBINE need K31_SF6=1 (the K31X block follows sf6's clone table)")
         hdr = k31x.header_check()
-        _LOG(f"K (1.6): K31X block in every layer's clone table, flags {k31x.env_flags()} "
+        _LOG(f"K (1.5): K31X block in every layer's clone table, flags {k31x.env_flags()} "
              f"(C1 all-token head: {bool(k31x.env_flags() & k31x.ALLT)}, C3 few-CTA combine: "
              f"{bool(k31x.env_flags() & k31x.FEW_COMBINE)}); the K build of the fork's headers ({hdr})")
     if MODE == "staged":

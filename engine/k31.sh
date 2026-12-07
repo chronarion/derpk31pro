@@ -131,7 +131,7 @@ up() {
   for p in $MODEL $NATIVE ${DRAFTS:+$DRAFT} $HI2_DIR ${MEANS_DIR:+$MEANS_DIR}; do   # docker would create missing paths as root
     [ -e "$p" ] || { log "missing $p"; return 1; }
   done
-  # K31_MM_ALLT=1 / K31_MM_FEW_COMBINE=1 (1.6, K: designs C1 / C3): the K build of the fork's two headers
+  # K31_MM_ALLT=1 / K31_MM_FEW_COMBINE=1 (1.5, K: designs C1 / C3): the K build of the fork's two headers
   # (overlay/megamoe_k31_k: overlay/megamoe_k31's plus C1's and C3's blocks, a separate JIT instantiation of every
   # MegaMoE kernel); without the flags the fork's headers as they are (v1.4's)
   FORK_INC=$D/overlay/megamoe_k31/include/deep_gemm

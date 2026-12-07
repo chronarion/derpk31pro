@@ -1,4 +1,4 @@
-"""W option 1 (Fable round 16, 2.2) on the GB300: one k31i8 build's multi-row launch (dense_i8_rows, ring depth x1, PDL
+"""W option 1 on the GB300: one k31i8 build's multi-row launch (dense_i8_rows, ring depth x1, PDL
 on as in the engine) on the two N = 7,168 shapes at 10 / 16 / 20 rows, timed quiet (CUDA graphs of R calls over
 enough weight copies to defeat L2, as bench_i8_rows.py) and in a chain (o_proj 7168x7168 then the routed up 7168x3584,
 back to back in one graph, as a layer runs them), and a digest of every output (seeded weights and inputs: two

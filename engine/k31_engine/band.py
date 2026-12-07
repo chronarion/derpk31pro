@@ -350,7 +350,7 @@ class _Fused(ctypes.Structure):
 
 assert ctypes.sizeof(_Fused) == 168, "rtxband_fused.cu FusedArgs is 168 bytes"
 
-# 1.6, J (K31_BAND_J): a decode batch's band calls in one send launch and one finish launch (rtxband_fused.cu JointArgs)
+# 1.5, J (K31_BAND_J): a decode batch's band calls in one send launch and one finish launch (rtxband_fused.cu JointArgs)
 JMAX = 4                                            # the mailbox's slots (band_mailbox.h NSLOT)
 
 
@@ -390,7 +390,7 @@ class Fused:
         # K31_BAND_QSEND (1.5): the send's variant (rtxband_fused_qsend_v; 0 = band_qsend as before): 1 = the rows
         # quantized into shared memory, then 16-byte stores into the request slot; 2 = one bulk copy per row. The same
         # bytes in the same places (tests/test_qsend.py)
-        # 3 (1.6, S1 of Fable round 16): the plan before the send's griddepcontrol.wait, checked after it, beside the
+        # 3 (1.5, S1): the plan before the send's griddepcontrol.wait, checked after it, beside the
         # rows' quantization into shared memory (librtxband_fused_j.so and later; the joint send too)
         self.qsend_v = int(os.environ.get("K31_BAND_QSEND", "0") or 0)
         self.has_s1 = hasattr(self.lib, "rtxband_fused_s1")

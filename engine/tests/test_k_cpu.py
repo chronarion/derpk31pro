@@ -1,4 +1,4 @@
-"""CPU checks of K (1.6: designs C1 and C3 as a compile-time build; k31_engine/k31x.py, overlay/megamoe_k31_k):
+"""CPU checks of K (1.5: designs C1 and C3 as a compile-time build; k31_engine/k31x.py, overlay/megamoe_k31_k):
   0. The switch: the K build's impls header without its K blocks (the lines from "// K>> K31_MM_K" to "// <<K") is
      overlay/megamoe_k31's (v1.4's) byte for byte, and its scheduler header is v1.4's; every block is closed and
      non-empty, and the v1.4 lines a block replaces sit between an "#if 0" that ends one block and an "#endif" that

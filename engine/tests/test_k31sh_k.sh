@@ -1,5 +1,5 @@
 #!/bin/bash
-# engine/k31.sh with docker, curl and nvidia-smi stubbed (1.6, K: K31_MM_ALLT / K31_MM_FEW_COMBINE): which fork headers
+# engine/k31.sh with docker, curl and nvidia-smi stubbed (1.5, K: K31_MM_ALLT / K31_MM_FEW_COMBINE): which fork headers
 # `up` mounts. Without the flags overlay/megamoe_k31's two headers (v1.4's); with either flag the K build's
 # (overlay/megamoe_k31_k), the only other difference in the command line being the flags themselves; with a flag and a
 # profile without the fork headers, a refusal before anything starts. Nothing starts: the stubs log their arguments;

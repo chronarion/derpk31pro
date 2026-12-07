@@ -1,5 +1,5 @@
 #!/bin/bash
-# derpk31pro 1.6, K: designs C1 and C3 on the GB300 from the K build of the fork's headers (tests/fork/k_test.py): the
+# derpk31pro 1.5, K: designs C1 and C3 on the GB300 from the K build of the fork's headers (tests/fork/k_test.py): the
 # K31X block against the kernel without it, in one fresh container of the kimi-k31 image (the K build laid over a copy
 # of the include tree: FORK_VIA=copy; fresh JIT cache). usage: run_k.sh [TAG] ["ENV=VAL ..."]. Output: $OUT/TAG.out
 # (default OUT=$PWD/out). --rm, no core dumps, cores 48-51, no network, at most TIMEOUT seconds (default 1500; killed on

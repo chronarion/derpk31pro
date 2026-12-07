@@ -1411,7 +1411,7 @@ void launch_rows_mt(const half* xp, const uint4* wp, const float* sp, __nv_bfloa
     // three blocks per SM (<= 80 registers) where that needs no spills (ptxas -v), else two (<= 128 registers)
     constexpr int MINB = (PD * SPW <= 8 && (MT == 1 || (MT == 2 && SPW < 4))) ? 3 : 2;
 #ifdef K31_I8_W1
-    // W option 1 (Fable round 16, 2.2; test builds only, -DK31_I8_W1): a two-tile launch of SPW 4 whose grid exceeds
+    // W option 1 (test builds only, -DK31_I8_W1): a two-tile launch of SPW 4 whose grid exceeds
     // two blocks per SM takes the three-blocks-per-SM instantiation (registers capped, spills allowed): one wave
     // instead of two; the same K slices, cluster size and sums, so the same bits
     if constexpr (MT == 2 && SPW == 4 && PD * SPW <= 8) {

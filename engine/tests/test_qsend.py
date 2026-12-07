@@ -12,7 +12,7 @@ the mailbox is a fresh /dev/shm file nobody serves; nothing waits for results).
   3. Steps (QSEND_STAMPS: the same source built with -DK31_QSEND_STAMPS). 200 eager sends per variant (T = 5); the
      GB300 timer's medians after each send's start: plan done, rows quantized (variants 1 / 2), stores issued,
      stores visible, tag published (QSEND stamps lines).
-  4. S1 (1.6, variant 3: the plan before the send's wait; a library that exports rtxband_fused_s1): the send's PDL
+  4. S1 (1.5, variant 3: the plan before the send's wait; a library that exports rtxband_fused_s1): the send's PDL
      predecessor lets it start at once and writes its ids, weights and rows only after a delay (the library's test
      writer), so the plan is made from the old inputs first; eagerly and in a CUDA graph: the slot, door, state,
      stats and served flags equal 1.4's send of the new inputs, and the re-check made the plan again (replans > 0).

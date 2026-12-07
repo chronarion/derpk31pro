@@ -394,7 +394,7 @@ __global__ void __launch_bounds__(THREADS) band_finish_bf16(const FusedArgs a) {
     // v4: out = bf16(out + rows (if added) + msum) with one rounding, and each row's RMS statistic of the result.
     // Element groups of 8: i = tid + j * THREADS; a warp's 32 groups of a turn lie in one row (448 = 14 x 32)
     // the RMS statistic's partial sums: one slot per (row, 32-group chunk), written once and added in index order below
-    // (1.6: shared-memory atomics added them in the order the warps arrived, so the statistic's last bits could change
+    // (1.5: shared-memory atomics added them in the order the warps arrived, so the statistic's last bits could change
     // from run to run and between kernels; the joint finish must equal this one bit for bit)
     __shared__ float rpart[MT][H / 8 / 32];
     static_assert((H / 8) % 32 == 0, "a warp's 32 groups of a turn lie in one row");
@@ -517,7 +517,7 @@ __global__ void __launch_bounds__(THREADS) band_finish_bf16(const FusedArgs a) {
   }
 }
 
-// ---- 1.6, J (Fable round 16, 2.1): a decode batch's band calls in one send launch and one finish launch ----------
+// ---- 1.5, J: a decode batch's band calls in one send launch and one finish launch ----------
 // The joint path (K31_DECODE_JOINT=2) used to send its verify blocks' calls one after the other on the band stream (a
 // launch and a tag copy each) and to finish them one after the other; a send not yet on an SM when MegaMoE's blocks
 // arrived could not start until MegaMoE ended. Here CTA j of one launch is verify block j's send as band_qsend_t
@@ -781,7 +781,7 @@ __global__ void __launch_bounds__(THREADS) band_finish_joint(const JointArgs ja)
   const unsigned long long status = sh[0];
   if (a.msum != nullptr || a.rstd != nullptr) {
     // the RMS statistic's partial sums: one slot per (row, 32-group chunk), written once and added in index order below
-    // (1.6: shared-memory atomics added them in the order the warps arrived, so the statistic's last bits could change
+    // (1.5: shared-memory atomics added them in the order the warps arrived, so the statistic's last bits could change
     // from run to run and between kernels; the joint finish must equal this one bit for bit)
     __shared__ float rpart[MT][H / 8 / 32];
     static_assert((H / 8) % 32 == 0, "a warp's 32 groups of a turn lie in one row");
@@ -917,7 +917,7 @@ __global__ void __launch_bounds__(THREADS) band_finish_joint(const JointArgs ja)
   }
 }
 
-// ---- 1.6, S1 (Fable round 16, 2.3; K31_BAND_QSEND=3): the send's plan before its wait, beside the quantization ----
+// ---- 1.5, S1 (K31_BAND_QSEND=3): the send's plan before its wait, beside the quantization ----
 // The plan reads only the router's ids and weights and the two maps; the rows need the latent down's output. So the
 // first NPMAX threads plan before their griddepcontrol.wait (ids and weights through L2, ld.global.cg, so that the
 // re-read below cannot come from this SM's L1), then wait, re-read the ids and weights and compare: all equal, the plan
@@ -1223,7 +1223,7 @@ int rtxband_fused_qsend_v(const RtxBandFused* a, void* stream, int variant) {
   return launch_pdl(band_qsend, f, (cudaStream_t)stream);
 }
 
-// 1.6, S1: this build has variant 3 (band_qsend_s1 / band_qsend_joint_s1)
+// 1.5, S1: this build has variant 3 (band_qsend_s1 / band_qsend_joint_s1)
 int rtxband_fused_s1(void) { return 3; }
 
 // S1 tests: the plans made again after the wait (a predecessor changed the ids or weights), read and cleared
@@ -1260,7 +1260,7 @@ int rtxband_fused_finish(const RtxBandFused* a, void* stream) {
   return launch_pdl(band_finish_bf16, *reinterpret_cast<const FusedArgs*>(a), (cudaStream_t)stream);
 }
 
-// 1.6, J: a decode batch's band calls in one send launch and one finish launch (k31_engine/band.py Fused.qsend_joint /
+// 1.5, J: a decode batch's band calls in one send launch and one finish launch (k31_engine/band.py Fused.qsend_joint /
 // finish_joint; K31_BAND_J). The argument block: JMAX call blocks as RtxBandFused, then the batch's fields.
 struct RtxBandJoint {
   RtxBandFused blk[JMAX];

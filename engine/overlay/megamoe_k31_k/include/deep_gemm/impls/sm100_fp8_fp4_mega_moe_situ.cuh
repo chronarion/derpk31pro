@@ -1,5 +1,5 @@
 // K>> K31_MM_K
-// derpk31pro 1.6, K (designs C1 and C3 of Fable round 15 as a compile-time build): overlay/megamoe_k31's kernel
+// derpk31pro 1.5, K (designs C1 and C3 as a compile-time build): overlay/megamoe_k31's kernel
 // header (v1.4's) with C1's and C3's blocks, each between a "// K>> K31_MM_K" line and a "// <<K" line. Without those
 // blocks this file is that header byte for byte (tests/test_k_cpu.py checks it); a block hides the v1.4 lines it
 // replaces between "#if 0" and "#endif". k31.sh mounts this folder's two headers instead of overlay/megamoe_k31's
@@ -194,7 +194,7 @@ __device__ __forceinline__ uint2 add_bf16x4(uint2 y, const uint2 o) {
 }  // namespace w6p3
 
 // K>> K31_MM_K
-// derpk31pro 1.6, K (C1 and C3 of Fable round 15; 1.5's k31x without A2 / C2 / B): an extension block of the layer's
+// derpk31pro 1.5, K (C1 and C3; the K31X block without A2 / C2 / B): an extension block of the layer's
 // control, after its clone table and the table's tail (control words 14-15 + kOffset), written by the engine once per
 // layer (k31_engine/k31x.py), magic "K31X", announced by control word 11 bit 3. Without it (or its flag) the kernel
 // runs as v1.4's. flags:
@@ -651,7 +651,7 @@ sm100_fp8_fp4_mega_moe_situ_impl(void* y,
     const bool drp_sf6 = (drp_sf6_ctl & derpseek_sf6::kCtlOn) != 0u;
     const uint32_t drp_sf6_word = drp_sf6 ? derpseek_sf6::kE0Word : 0u;   // what a coded call adds to a routed token scale word
     // K>> K31_MM_K
-    // derpk31pro 1.6, K: the layer's extension block (k31x), if the engine wrote one
+    // derpk31pro 1.5, K: the layer's extension block (k31x), if the engine wrote one
     k31x::Ext* const k31_ext = k31x::ext(cumulative_local_expert_recv_stats, drp_host);
     const uint32_t k31_flags = k31_ext != nullptr ? k31_ext->flags : 0u;
     // <<K
@@ -686,7 +686,7 @@ sm100_fp8_fp4_mega_moe_situ_impl(void* y,
     const bool allt_head = kHasShared and fast_dispatch and BLOCK_M == 16 and num_tokens <= 16;
     // K>> K31_MM_K
 #endif
-    // derpk31pro 1.6, K (C1, k31x::kAllt): also without a fused shared expert
+    // derpk31pro 1.5, K (C1, k31x::kAllt): also without a fused shared expert
     const bool allt_head = (kHasShared or (k31_flags & k31x::kAllt) != 0u) and fast_dispatch and BLOCK_M == 16 and
                            num_tokens <= 16;
     // <<K
@@ -803,7 +803,7 @@ sm100_fp8_fp4_mega_moe_situ_impl(void* y,
             const bool drp_sf6_allt = drp_sf6 and allt_head;
             // K>> K31_MM_K
 #endif
-            // (derpk31pro 1.6, K / C1: an all-token call without a shared expert copies them too, + E0 only if coded)
+            // (derpk31pro 1.5, K / C1: an all-token call without a shared expert copies them too, + E0 only if coded)
             const bool drp_sf6_allt = allt_head and (drp_sf6 or not kHasShared);
             // <<K
             uint32_t drp_sf6_w[kSf6Iters];
@@ -1276,7 +1276,7 @@ sm100_fp8_fp4_mega_moe_situ_impl(void* y,
         }
 
         // K>> K31_MM_K
-        // derpk31pro 1.6, K (C1): without a fused shared expert the all-token head reads the call's tokens where the
+        // derpk31pro 1.5, K (C1): without a fused shared expert the all-token head reads the call's tokens where the
         // launcher put them (the input token buffer) through this CTA's clone of the L1 token map, re-based there; the
         // clone sits in the layer's extension block (a call writes only its own layer's)
         const cute::TmaDescriptor* k31_allt_map = &tensor_map_shared_l1_acts;
@@ -1326,7 +1326,7 @@ sm100_fp8_fp4_mega_moe_situ_impl(void* y,
             const auto tensor_map_sfa_ptr = task_info.block_phase == sched::BlockPhase::Linear1 ? (allt_head and not drp_sf6 ? &tensor_map_shared_l1_acts_sf : &tensor_map_l1_acts_sf) :
             // K>> K31_MM_K
 #endif
-            // (derpk31pro 1.6, K / C1: without a shared expert always the copy in ring block 0)
+            // (derpk31pro 1.5, K / C1: without a shared expert always the copy in ring block 0)
             const auto tensor_map_sfa_ptr = task_info.block_phase == sched::BlockPhase::Linear1 ? (allt_head and not drp_sf6 and kHasShared ? &tensor_map_shared_l1_acts_sf : &tensor_map_l1_acts_sf) :
             // <<K
                                             task_info.block_phase == sched::BlockPhase::Linear2 ? &tensor_map_l2_acts_sf :
@@ -2361,7 +2361,7 @@ sm100_fp8_fp4_mega_moe_situ_impl(void* y,
             for (uint32_t item = epilogue_warp_idx * kNumSMs + sm_idx; not w6c11_skip and item < num_tokens * kNumPieces;
             // K>> K31_MM_K
 #endif
-            // derpk31pro 1.6, K (C3, k31x::kFewCombine): items CTA-major, so a decode call's few items fill few CTAs and
+            // derpk31pro 1.5, K (C3, k31x::kFewCombine): items CTA-major, so a decode call's few items fill few CTAs and
             // the others leave after the cleanup barrier; the same items, each computed as before
             for (uint32_t item = (k31_flags & k31x::kFewCombine) != 0u ? sm_idx * kNumEpilogueWarps + epilogue_warp_idx :
                                                                         epilogue_warp_idx * kNumSMs + sm_idx;

@@ -1,4 +1,4 @@
-"""K (1.6: designs C1 and C3 as a compile-time build) on the GB300: the K build of the fork's headers
+"""K (1.5: designs C1 and C3 as a compile-time build) on the GB300: the K build of the fork's headers
 (overlay/megamoe_k31_k), in the engine's form (one bank through vLLM's DeepGemmMegaMoEExperts, its coded twin attached
 with k31_engine/sf6rows.attach: the fork's control block with the layer's clone table and the K31X block after it).
   0. The JIT compiles the K build (k31x.header_check on the include tree it was pointed at).

@@ -1,4 +1,4 @@
-"""CPU check of K31_BAND_J (1.6, Fable round 16's J), no GPU:
+"""CPU check of K31_BAND_J (1.5), no GPU:
   1. band._Joint is rtxband_fused.cu's JointArgs: 720 bytes, the same field offsets.
   2. band.Fused.qsend_joint / finish_joint with the joint build's library (loaded on the CPU; its launch functions
      replaced by catchers): every block's call block as Fused.qsend / finish would pack it for that block alone (ids,
