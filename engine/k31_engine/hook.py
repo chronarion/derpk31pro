@@ -307,6 +307,10 @@ JOINT_CHECK = int(os.environ.get("K31_DECODE_JOINT_CHECK", "0") or 0)
 # call, the records staged, the records another block of the call stages too, and the distinct rows MegaMoE reads
 # against the sum of the blocks' own; logged every 2,000 steps.
 JOINT_STAT = os.environ.get("K31_DECODE_JOINT_STAT", "0") == "1"
+# K31_J0=1 (1.6, Fable round 16's J0, J's kill test; off by default): level 2's one MegaMoE call waits for the band
+# stream's sends of all its blocks (main.wait_event(band_ev) before the call), so no send is left to start after
+# MegaMoE's blocks have taken every SM. Nothing else changes: the same sends, plans, stagers, finishes and bits.
+J0 = os.environ.get("K31_J0", "0") == "1"
 BAND_NSLOT = 4                      # band_mailbox.h NSLOT: calls the mailbox holds before one is finished
 _JT: dict = {"on": False, "r0": 0, "msum": None, "checks": {}, "seen": set(), "level": {}}
 
@@ -443,6 +447,8 @@ def _joint_moe(self, st, chunks: list, fronts: list, lds: list):
     w = fronts[0][1] if one else torch.cat([f[1] for f in fronts])
     ids = fronts[0][2]
     rall = rows[0][0] if len(rows) == 1 else torch.cat([r for r, _s in rows])
+    if J0 and band_ev is not None:                       # K31_J0: the call (prep included) after the blocks' sends
+        main.wait_event(band_ev)
     out = _orig["forward"](self, x, w, rall.to(ids.dtype), None)
     if tail and out.dim() == 2 and out.is_contiguous() and out.dtype == torch.bfloat16:
         if st.up_eps is None:
