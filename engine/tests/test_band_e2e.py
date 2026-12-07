@@ -7,6 +7,8 @@ records each, ranks 105..222 of rank-pass1.json); this process works on the GB30
   3. calls: random routings (resident, band and other experts mixed), plan + quant + send + finish, the rows added
      against the torch reference (reference.forward on the decoded hi2 records, MegaMoE's arithmetic).
   4. the same calls captured once in a CUDA graph and replayed with new inputs copied in.
+  (5-8: the command ring, the fused kernels, the cap, the v4 finish; 9: J's joint send and finish, B = 2 / 4, with a
+  joint build: K31_BAND_FUSED_LIB=librtxband_fused_j.so)
 Env: RTX, GB300 (UUIDs). Exit code 0 = PASS.
 """
 import json
@@ -351,7 +353,7 @@ try:
     # the unfused path with every other band expert's picks at weight 0 (they then sort last and add exact zeros)
     CAP = 4
     bad, n_cmp, n_capped = 0, 0, 0
-    V3 = any(v in os.environ.get("K31_BAND_FUSED_LIB", "") for v in ("v3", "v4"))
+    V3 = any(v in os.environ.get("K31_BAND_FUSED_LIB", "") for v in ("v3", "v4")) or fz.has_joint
     n_flags, bad_flags = 0, 0
     old_cap = band.BAND_MAXE
     band.BAND_MAXE = CAP
@@ -418,7 +420,7 @@ try:
 
     # 8. v4 (K31_TAIL1): finish with msum and rstd = bf16(base + the call's rows + msum) in one rounding, bit for bit
     # against the unfused rows, and the RMSNorm statistic of the result
-    if "v4" in os.environ.get("K31_BAND_FUSED_LIB", ""):
+    if "v4" in os.environ.get("K31_BAND_FUSED_LIB", "") or fz.has_joint:
         bad8, worst8, n8 = 0, 0.0, 0
         for trial in range(10):
             L = LAYERS[trial % 2]
@@ -453,6 +455,119 @@ try:
             worst8 = max(worst8, float(((rstd[:T] - rs_want).abs() / rs_want).max()))
         check("v4: finish with msum and rstd = bf16(base + rows + msum), statistic of the result", bad8 == 0 and
               worst8 < 2e-6, f"({n8} calls, rstd rel err {worst8:.1e})")
+
+    # 9. J (K31_BAND_J; a build with the joint kernels): a decode batch's B = 2 / 4 calls of one layer in one joint send
+    # and one joint finish against the same calls through today's level 2 (fused sends one after the other with tag
+    # copies, then fused finishes one after the other), on the live service: out (with msum) and the RMSNorm statistics
+    # bit for bit, stats and served flags, statuses per call (an empty call in some batches) and the state's counters.
+    # Then B = 4 batches at the serving bound (60 us; J: + 55 us per earlier call from its publish): timeouts counted
+    # for both paths (information: the RTX's service time decides them)
+    if fz.has_joint:
+        jbuf = band.joint_buffers(dev)
+        bad9, n9, n_calls9, n_empty9 = 0, 0, 0, 0
+        SIZES = ((5, 5), (5, 5, 5, 5), (3, 8), (2, 5, 1, 5), (8, 8), (5, 5, 5, 5), (1, 1), (4, 6, 5, 3))
+        for trial in range(24):
+            L = LAYERS[trial % 2]
+            sizes = SIZES[trial % len(SIZES)]
+            nt, B = sum(sizes), len(sizes)
+            empty_k = (trial // len(SIZES)) - 1             # second and third round: call 0 / 1 without band picks
+            bmap = torch.tensor(m[L], device=dev)
+            ids_l, w_l, row = [], [], None
+            for k, T in enumerate(sizes):
+                ids, w, row, _ = routing(L, T, g)
+                if k == empty_k:                             # resident experts only: nothing for the band
+                    nat = torch.tensor([int(e) for e in rank[str(L)]][:HBM])
+                    ids = torch.stack([nat[torch.randperm(HBM, generator=g)[:16]] for _ in range(T)]).int()
+                ids_l.append(ids.to(dev).contiguous())
+                w_l.append(w.to(dev).float().contiguous())
+            row_d = row.to(dev)
+            x = (torch.randn(nt, 3584, generator=g) * 0.5).to(torch.bfloat16).to(dev)
+            base = (torch.randn(nt, 3584, generator=g) * 0.1).to(torch.bfloat16).to(dev)
+            msum = (torch.randn(nt, 3584, generator=g) * 0.05).to(dev)
+            spans = []
+            for T in sizes:
+                spans.append((spans[-1][1] if spans else 0, (spans[-1][1] if spans else 0) + T))
+            # today's level 2: the sends, each call's tag copied, then the finishes with the tag put back
+            c0 = gb.counters()
+            out1, rs1 = base.clone(), torch.full((nt,), float("nan"), device=dev)
+            sv1, st1 = torch.zeros(nt, 16, dtype=torch.int32, device=dev), torch.zeros(3, dtype=torch.int32, device=dev)
+            tags1 = torch.zeros(4, dtype=torch.int64, device=dev)
+            for k, (a, b) in enumerate(spans):
+                fz.qsend(ids_l[k], w_l[k], row_d, bmap, x[a:b], st1, L, served=sv1[a:b])
+                tags1[k:k + 1].copy_(gb.st[1:2])
+            stat1 = []
+            for k, (a, b) in enumerate(spans):
+                gb.st[1:2].copy_(tags1[k:k + 1])
+                fz.finish(out1[a:b], msum=msum[a:b].contiguous(), rstd=rs1[a:], eps=1e-6)
+                torch.cuda.synchronize()
+                stat1.append(int(gb.st[4]))
+            c1 = gb.counters()
+            # J
+            out2, rs2 = base.clone(), torch.full((nt,), float("nan"), device=dev)
+            sv2, st2 = torch.zeros(nt, 16, dtype=torch.int32, device=dev), torch.zeros(3, dtype=torch.int32, device=dev)
+            jbuf["status"].fill_(-1)
+            seq_before = int(gb.st[0])
+            fz.qsend_joint([(ids_l[k], w_l[k], x[a:b], sv2[a:b]) for k, (a, b) in enumerate(spans)], row_d, bmap, st2,
+                           L, jbuf)
+            fz.finish_joint([(out2[a:b], msum[a:b].contiguous(), rs2[a:b]) for a, b in spans], jbuf, eps=1e-6)
+            torch.cuda.synchronize()
+            c2 = gb.counters()
+            stat2 = jbuf["status"][:B].tolist()
+            n9 += 1
+            n_calls9 += B
+            n_empty9 += sum(1 for v in stat2 if v == 3)
+            why = []
+            if not torch.equal(out1.view(torch.int16), out2.view(torch.int16)):
+                why.append(f"out max diff {float((out1.float() - out2.float()).abs().max())}")
+            if not torch.equal(rs1.view(torch.int32), rs2.view(torch.int32)):
+                why.append("rstd")
+            if not torch.equal(st1, st2) or not torch.equal(sv1, sv2):
+                why.append(f"stats {st1.tolist()} vs {st2.tolist()} / served flags")
+            if stat1 != stat2 or any(v not in (0, 3) for v in stat2):
+                why.append(f"statuses {stat1} vs {stat2}")
+            for key in ("n_added", "n_timeout", "n_error", "n_empty", "n_down", "idx"):
+                if c1[key] - c0[key] != c2[key] - c1[key]:
+                    why.append(f"{key} +{c1[key] - c0[key]} vs +{c2[key] - c1[key]}")
+            if int(gb.st[0]) != seq_before + B or jbuf["count"].tolist() != [0, 0, 0, 0]:
+                why.append(f"seq {seq_before} -> {int(gb.st[0])}, tickets {jbuf['count'].tolist()}")
+            if why:
+                bad9 += 1
+                print(f"  J trial {trial} sizes {sizes}: {'; '.join(why[:4])}")
+        check("J: joint send + joint finish (B = 2 / 4) bit-equal to today's level 2 sends and finishes on the live "
+              "service: out, rstd, stats, served flags, statuses, counters, seq", bad9 == 0 and n_empty9 > 0,
+              f"({n9} batches, {n_calls9} calls, {n_empty9} empty)")
+        # the serving bound: timeouts of B = 4 batches, today's level 2 against J (information)
+        tmo = {}
+        for name in ("today", "J"):
+            c0 = gb.counters()
+            for trial in range(40):
+                L = LAYERS[trial % 2]
+                bmap = torch.tensor(m[L], device=dev)
+                blk = []
+                for k in range(4):
+                    ids, w, row, _ = routing(L, 5, g)
+                    blk.append((ids.to(dev).contiguous(), w.to(dev).float().contiguous(),
+                                (torch.randn(5, 3584, generator=g) * 0.5).to(torch.bfloat16).to(dev)))
+                row_d = row.to(dev)
+                out = torch.zeros(20, 3584, dtype=torch.bfloat16, device=dev)
+                if name == "today":
+                    tg = torch.zeros(4, dtype=torch.int64, device=dev)
+                    for k, (i_, w_, x_) in enumerate(blk):
+                        fz.qsend(i_, w_, row_d, bmap, x_, None, L)
+                        tg[k:k + 1].copy_(gb.st[1:2])
+                    for k in range(4):
+                        gb.st[1:2].copy_(tg[k:k + 1])
+                        fz.finish(out[5 * k:5 * k + 5], timeout_us=60)
+                else:
+                    fz.qsend_joint([(i_, w_, x_, None) for i_, w_, x_ in blk], row_d, bmap, None, L, jbuf)
+                    fz.finish_joint([(out[5 * k:5 * k + 5], None, None) for k in range(4)], jbuf, timeout_us=60)
+                torch.cuda.synchronize()
+                time.sleep(0.002)                            # the RTX done with late calls before the next batch
+            c1 = gb.counters()
+            tmo[name] = (c1["n_timeout"] - c0["n_timeout"], c1["n_added"] - c0["n_added"])
+        print(f"INFO J serving bound: 40 batches of 4 calls at 60 us: today's level 2 {tmo['today'][0]} timeouts "
+              f"({tmo['today'][1]} added), J {tmo['J'][0]} timeouts ({tmo['J'][1]} added; + {fz.per_block_ns // 1000} us "
+              f"per earlier call)", flush=True)
 finally:
     if side.poll() is None:
         side.send_signal(signal.SIGTERM)

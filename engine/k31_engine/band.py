@@ -350,6 +350,28 @@ class _Fused(ctypes.Structure):
 
 assert ctypes.sizeof(_Fused) == 168, "rtxband_fused.cu FusedArgs is 168 bytes"
 
+# 1.6, J (K31_BAND_J): a decode batch's band calls in one send launch and one finish launch (rtxband_fused.cu JointArgs)
+JMAX = 4                                            # the mailbox's slots (band_mailbox.h NSLOT)
+JOINT_BLOCK_US = float(os.environ.get("K31_BAND_J_BLOCK_US", "55"))   # the finish's allowance per earlier call of a batch
+
+
+class _Joint(ctypes.Structure):
+    _fields_ = [("blk", _Fused * JMAX), ("nb", ctypes.c_int), ("pad0", ctypes.c_int), ("jtags", ctypes.c_void_p),
+                ("jtpub", ctypes.c_void_p), ("jstatus", ctypes.c_void_p), ("jcount", ctypes.c_void_p),
+                ("per_block_ns", ctypes.c_ulonglong)]
+
+
+assert ctypes.sizeof(_Joint) == JMAX * 168 + 48, "rtxband_fused.cu JointArgs"
+
+
+def joint_buffers(dev) -> dict:
+    """A layer's words for the joint kernels: block j's tag and publish time, the finish's status per block (ST_*),
+    and the send's tickets (CTAs ended, CTAs started, whose turn to publish; zero between launches)."""
+    return {"tags": torch.zeros(JMAX, dtype=torch.int64, device=dev),
+            "tpub": torch.zeros(JMAX, dtype=torch.int64, device=dev),
+            "status": torch.zeros(JMAX, dtype=torch.int64, device=dev),
+            "count": torch.zeros(4, dtype=torch.int32, device=dev)}
+
 
 class Fused:
     """The two fused GB300 kernels of a band call (rtxband_fused.cu): qsend = work list + MXFP8 rows + tag in one
@@ -374,6 +396,11 @@ class Fused:
             self.lib.rtxband_fused_qsend_v.argtypes = [ctypes.POINTER(_Fused), ctypes.c_void_p, ctypes.c_int]
         self.gb = gb
         self.has_prior = hasattr(self.lib, "rtxband_fused_prior")     # B1: builds that read prior / prior_on
+        self.has_joint = hasattr(self.lib, "rtxband_fused_joint")     # J: builds with the joint kernels
+        if self.has_joint:
+            self.lib.rtxband_fused_qsend_joint.argtypes = [ctypes.POINTER(_Joint), ctypes.c_void_p, ctypes.c_int]
+            self.lib.rtxband_fused_finish_joint.argtypes = [ctypes.POINTER(_Joint), ctypes.c_void_p]
+        self.per_block_ns = int(JOINT_BLOCK_US * 1000)
         self.lib_path = lib
         self.prior = None                                             # (c_float * 8) per row of a call, or None
         self.prior_graphs_only = True
@@ -450,6 +477,58 @@ class Fused:
         rc = self.lib.rtxband_fused_finish(ctypes.byref(a), ctypes.c_void_p(torch.cuda.current_stream().cuda_stream))
         if rc != 0:
             raise RuntimeError(f"K31 band: fused finish launch failed ({rc})")
+
+
+    def _joint(self, nb: int, jbuf: dict) -> _Joint:
+        if not self.has_joint:
+            raise RuntimeError(f"K31_BAND_J: {self.lib_path} has no joint kernels (librtxband_fused_j.so)")
+        assert 1 <= nb <= JMAX, f"K31_BAND_J: {nb} blocks (1..{JMAX})"
+        j = _Joint()
+        j.nb = nb
+        j.jtags, j.jtpub = jbuf["tags"].data_ptr(), jbuf["tpub"].data_ptr()
+        j.jstatus, j.jcount = jbuf["status"].data_ptr(), jbuf["count"].data_ptr()
+        j.per_block_ns = self.per_block_ns
+        return j
+
+    def qsend_joint(self, blocks, row_map: torch.Tensor, band_map: torch.Tensor, stats: torch.Tensor, layer: int,
+                    jbuf: dict, flags: int = FLAGS_MEGAMOE, sf_min: int = SF_MIN_MEGAMOE, cap: int = None) -> None:
+        """J (K31_BAND_J): one launch sends a decode batch's calls, block j = qsend of blocks[j] = (ids [T, 16] int32,
+        w [T, 16] float32, x [T, 3584] bf16, served [T, 16] int32 or None), with seq = the state's + 1 + j (an empty
+        block sends nothing and leaves its seq unused); block j's tag and publish time land in jbuf (joint_buffers)."""
+        cap = BAND_MAXE if cap is None else int(cap)
+        fl = flags | (((cap & 0xFF) << 16) if 0 < cap < MAXE else 0)
+        j = self._joint(len(blocks), jbuf)
+        for k, (ids, w, x, served) in enumerate(blocks):
+            T = ids.shape[0]
+            assert 1 <= T <= MAXT and ids.dtype == torch.int32 and w.dtype == torch.float32 and x.dtype == torch.bfloat16
+            assert ids.is_contiguous() and w.is_contiguous() and x.is_contiguous() and x.shape == (T, H)
+            assert served is None or (served.dtype == torch.int32 and served.is_contiguous() and served.numel() >= T * 16)
+            j.blk[k] = self._prior(_Fused(self.gb.seg, self.gb.st.data_ptr(), ids.data_ptr(), w.data_ptr(),
+                                          row_map.data_ptr(), band_map.data_ptr(), x.data_ptr(), None,
+                                          stats.data_ptr() if stats is not None else None, T, layer & 0xFF, fl, sf_min,
+                                          SITU_ALPHA, SITU_BETA, 0, served.data_ptr() if served is not None else None))
+        rc = self.lib.rtxband_fused_qsend_joint(ctypes.byref(j), ctypes.c_void_p(torch.cuda.current_stream().cuda_stream),
+                                                self.qsend_v)
+        if rc != 0:
+            raise RuntimeError(f"K31 band: joint send launch failed ({rc})")
+
+    def finish_joint(self, parts, jbuf: dict, eps: float = 0.0, timeout_us: float = None) -> None:
+        """J (K31_BAND_J): one launch finishes a decode batch's calls, block j = finish of parts[j] = (out [T, 3584]
+        bf16, msum [T, 3584] float32 or None, rstd [T] float32 or None) with block j's tag from jbuf; the deadline:
+        the state's bound from the block's start and, besides it, the bound + K31_BAND_J_BLOCK_US per earlier
+        non-empty block of the batch from block j's publish time (rtxband_fused.cu band_finish_joint)."""
+        t = self.gb.timeout_ns if timeout_us is None else int(timeout_us * 1000)
+        j = self._joint(len(parts), jbuf)
+        for k, (out, msum, rstd) in enumerate(parts):
+            assert out.dtype == torch.bfloat16 and out.is_contiguous() and out.shape[1] == H
+            assert msum is None or (msum.dtype == torch.float32 and msum.is_contiguous() and msum.shape == out.shape)
+            assert rstd is None or (rstd.dtype == torch.float32 and rstd.numel() >= out.shape[0])
+            j.blk[k] = _Fused(self.gb.seg, self.gb.st.data_ptr(), None, None, None, None, None, out.data_ptr(), None,
+                              out.shape[0], 0, 0, 0, 0.0, 0.0, t, None, msum.data_ptr() if msum is not None else None,
+                              rstd.data_ptr() if rstd is not None else None, float(eps))
+        rc = self.lib.rtxband_fused_finish_joint(ctypes.byref(j), ctypes.c_void_p(torch.cuda.current_stream().cuda_stream))
+        if rc != 0:
+            raise RuntimeError(f"K31 band: joint finish launch failed ({rc})")
 
 
 class Bulk:

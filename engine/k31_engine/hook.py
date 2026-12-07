@@ -311,6 +311,12 @@ JOINT_STAT = os.environ.get("K31_DECODE_JOINT_STAT", "0") == "1"
 # stream's sends of all its blocks (main.wait_event(band_ev) before the call), so no send is left to start after
 # MegaMoE's blocks have taken every SM. Nothing else changes: the same sends, plans, stagers, finishes and bits.
 J0 = os.environ.get("K31_J0", "0") == "1"
+# K31_BAND_J=1 (1.6, Fable round 16's J; off by default; needs a band library with the joint kernels, e.g.
+# K31_BAND_FUSED_LIB=librtxband_fused_j.so): level 2's band calls go out in one send launch (block j = verify block
+# j's send: the same plan, bytes and tag protocol, seq = the state's + 1 + j), MegaMoE waits for it (as K31_J0), one
+# cut-mean launch takes all rows (the served flags row by row), and one finish launch adds every block's rows, block j
+# with a deadline from its publish time (band.py finish_joint). The same request bytes, RTX rows and per-row adds.
+BAND_J = os.environ.get("K31_BAND_J", "0") == "1"
 BAND_NSLOT = 4                      # band_mailbox.h NSLOT: calls the mailbox holds before one is finished
 _JT: dict = {"on": False, "r0": 0, "msum": None, "checks": {}, "seen": set(), "level": {}}
 
@@ -406,11 +412,22 @@ def _joint_moe(self, st, chunks: list, fronts: list, lds: list):
         for ev in lds:                                   # the send quantizes the latent rows
             bs.wait_event(ev)
         with torch.cuda.stream(bs):
-            for j, (a, b, c, ca) in enumerate(blocks):
-                x, w, ids = fronts[c][:3]
-                _band_send(st, x[a - ca:b - ca], ids[a - ca:b - ca], w[a - ca:b - ca],
-                           served=st.jserved[j] if BAND_SERVED else None)
-                st.jtags[j:j + 1].copy_(gb.st[1:2])       # the call's tag (0: nothing sent) for its finish
+            if BAND_J:                                   # K31_BAND_J: one launch, block j's tag into st.jbuf
+                jblocks = []
+                for j, (a, b, c, ca) in enumerate(blocks):
+                    x, w, ids = fronts[c][:3]
+                    ib, wb = ids[a - ca:b - ca], w[a - ca:b - ca]
+                    jblocks.append(((ib if ib.dtype == torch.int32 else ib.int()).contiguous(),
+                                    (wb if wb.dtype == torch.float32 else wb.float()).contiguous(),
+                                    x[a - ca:b - ca].contiguous(), st.jserved_rows[a:b] if BAND_SERVED else None))
+                fz.qsend_joint(jblocks, st.row_map, st.band_map, st.band_stats, st.idx, st.jbuf,
+                               cap=getattr(st, "band_cap", None))
+            else:
+                for j, (a, b, c, ca) in enumerate(blocks):
+                    x, w, ids = fronts[c][:3]
+                    _band_send(st, x[a - ca:b - ca], ids[a - ca:b - ca], w[a - ca:b - ca],
+                               served=st.jserved[j] if BAND_SERVED else None)
+                    st.jtags[j:j + 1].copy_(gb.st[1:2])   # the call's tag (0: nothing sent) for its finish
             band_ev = torch.cuda.Event()
             band_ev.record(bs)
     rows, served = [], []
@@ -421,7 +438,7 @@ def _joint_moe(self, st, chunks: list, fronts: list, lds: list):
                               pend=getattr(st, "pend", None), resmax=st.resmax, rowcap=_RCAP[0], cap=st.stage_cap,
                               row0=a, rowprior=_RPRI[0])
         rows.append((r, stage))
-        served.append(st.jserved[j] if (band_on and BAND_SERVED) else None)
+        served.append((st.jserved_rows[a:b] if BAND_J else st.jserved[j]) if (band_on and BAND_SERVED) else None)
     fs = None
     if tail:
         if _FIN["stream"] is None:
@@ -431,11 +448,20 @@ def _joint_moe(self, st, chunks: list, fronts: list, lds: list):
             fs.wait_stream(main)                         # the plans' row ids
             with torch.cuda.stream(fs):
                 fs.wait_event(band_ev)                   # the sends' served flags
-                for j, (a, b, c, ca) in enumerate(blocks):
-                    _x, w, ids = fronts[c][:3]
-                    sv = served[j]
-                    _dm.cut_mean_pre(_JT["msum"][a:b], rows[j][0], ids[a - ca:b - ca], w[a - ca:b - ca], st.cut_mean,
+                if BAND_J:                               # one launch over the batch's rows (the kernel works row by row)
+                    nt = blocks[-1][1]
+                    r_all = rows[0][0] if len(rows) == 1 else torch.cat([r for r, _s in rows])
+                    i_all = fronts[0][2] if len(fronts) == 1 else torch.cat([f[2] for f in fronts])
+                    w_all = fronts[0][1] if len(fronts) == 1 else torch.cat([f[1] for f in fronts])
+                    sv = st.jserved_rows[:nt] if (band_on and BAND_SERVED) else None
+                    _dm.cut_mean_pre(_JT["msum"][:nt], r_all, i_all, w_all, st.cut_mean,
                                      band=st.band_map if sv is None else None, served=sv)
+                else:
+                    for j, (a, b, c, ca) in enumerate(blocks):
+                        _x, w, ids = fronts[c][:3]
+                        sv = served[j]
+                        _dm.cut_mean_pre(_JT["msum"][a:b], rows[j][0], ids[a - ca:b - ca], w[a - ca:b - ca],
+                                         st.cut_mean, band=st.band_map if sv is None else None, served=sv)
     if JOINT_STAT:
         _joint_stat(rows)
     for j in range(len(blocks)):
@@ -447,7 +473,7 @@ def _joint_moe(self, st, chunks: list, fronts: list, lds: list):
     w = fronts[0][1] if one else torch.cat([f[1] for f in fronts])
     ids = fronts[0][2]
     rall = rows[0][0] if len(rows) == 1 else torch.cat([r for r, _s in rows])
-    if J0 and band_ev is not None:                       # K31_J0: the call (prep included) after the blocks' sends
+    if (J0 or BAND_J) and band_ev is not None:           # K31_J0 / K31_BAND_J: the call (prep included) after the sends
         main.wait_event(band_ev)
     out = _orig["forward"](self, x, w, rall.to(ids.dtype), None)
     if tail and out.dim() == 2 and out.is_contiguous() and out.dtype == torch.bfloat16:
@@ -458,10 +484,14 @@ def _joint_moe(self, st, chunks: list, fronts: list, lds: list):
         fs.wait_stream(main)                             # after MegaMoE
         with torch.cuda.stream(fs):
             fs.wait_event(band_ev)
-            for j, (a, b, c, ca) in enumerate(blocks):
-                gb.st[1:2].copy_(st.jtags[j:j + 1])       # this block's call
-                _band_finish(st, out[a:b], msum=_JT["msum"][a:b] if st.cut_mean is not None else None,
-                             rstd=st.jrstd[a:], eps=st.up_eps)
+            if BAND_J:                                   # K31_BAND_J: one launch, block j with its tag from st.jbuf
+                fz.finish_joint([(out[a:b], _JT["msum"][a:b] if st.cut_mean is not None else None, st.jrstd[a:b])
+                                 for a, b, _c, _ca in blocks], st.jbuf, eps=st.up_eps)
+            else:
+                for j, (a, b, c, ca) in enumerate(blocks):
+                    gb.st[1:2].copy_(st.jtags[j:j + 1])   # this block's call
+                    _band_finish(st, out[a:b], msum=_JT["msum"][a:b] if st.cut_mean is not None else None,
+                                 rstd=st.jrstd[a:], eps=st.up_eps)
             fev = torch.cuda.Event()
             fev.record(fs)
         _FIN["ev"] = fev                                 # joined in the routed output transform (_fin_join)
@@ -1562,9 +1592,18 @@ def _bind_joint(dev, layout) -> None:
                 st.jserved = torch.zeros((BAND_NSLOT, 16 * 16), dtype=torch.int32, device=dev)
                 st.jtags = torch.zeros(BAND_NSLOT, dtype=torch.int64, device=dev)
                 st.jrstd = torch.zeros(PEND_ROWS, dtype=torch.float32, device=dev)
+                if BAND_J:                               # K31_BAND_J: the joint kernels' words, served flags by row
+                    from . import band as _bandmod
+                    st.jbuf = _bandmod.joint_buffers(dev)
+                    st.jserved_rows = torch.zeros((max(SPLIT_MAX, PEND_ROWS), 16), dtype=torch.int32, device=dev)
                 band += 1
         if band and TAIL1:
             _JT["msum"] = torch.zeros(SPLIT_MAX, LATENT, dtype=torch.float32, device=dev)
+        if band and BAND_J:
+            fz = _BAND.get("fused")
+            if fz is None or not getattr(fz, "has_joint", False) or not TAIL1:
+                raise RuntimeError("K31_BAND_J needs the fused band library with the joint kernels "
+                                   "(K31_BAND_FUSED_LIB=librtxband_fused_j.so) and K31_TAIL1=1")
     e4 = split_blocks(4 * _SPLIT["P"], _SPLIT["block"], _SPLIT["rows"])
     _LOG(f"K31_DECODE_JOINT={DECODE_JOINT}: decode batches of {_SPLIT['rows'] + 1}..{SPLIT_MAX} rows share the dense "
          f"parts of a MoE layer per chunk of <= {JOINT_DENSE_ROWS} rows"

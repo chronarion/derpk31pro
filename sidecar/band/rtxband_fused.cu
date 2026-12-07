@@ -510,12 +510,396 @@ __global__ void __launch_bounds__(THREADS) band_finish_bf16(const FusedArgs a) {
   }
 }
 
+// ---- 1.6, J (Fable round 16, 2.1): a decode batch's band calls in one send launch and one finish launch ----------
+// The joint path (K31_DECODE_JOINT=2) used to send its verify blocks' calls one after the other on the band stream (a
+// launch and a tag copy each) and to finish them one after the other; a send not yet on an SM when MegaMoE's blocks
+// arrived could not start until MegaMoE ended. Here CTA j of one launch is verify block j's send as band_qsend_t
+// does it (the same plan, request bytes and tag protocol) with seq = the state's seq at entry + 1 + j: an empty call
+// publishes nothing and leaves its seq unused, which the mailbox allows ("a sender may skip seqs ... but never reuses
+// one"). The doors go out in seq order (joint_send_end). Every call's tag (0: nothing sent) and publish time go to
+// jtags / jtpub; the last CTA to end moves the state's seq past the batch. Block j of the finish launch waits for call j
+// with a deadline (band_finish_joint) and adds its rows exactly as band_finish_bf16 does; the state's counters move by
+// atomics (today's kernels run one at a time on one stream and update them plainly).
+constexpr int JMAX = NSLOT;
+struct JointArgs {
+  FusedArgs blk[JMAX];                 // block j's call as band_qsend / band_finish_bf16 take it: ids, w, x, served
+                                       //   (row-indexed flags), out, msum, rstd and T at block j's rows; one seg / st
+  int nb, pad0;                        // blocks (1 .. JMAX)
+  unsigned long long* jtags;           // [JMAX] block j's tag (0: nothing sent)
+  unsigned long long* jtpub;           // [JMAX] GB300 timer when block j's tag was published (0: nothing sent)
+  unsigned long long* jstatus;         // [JMAX] the finish's status per block (ST_*), or null
+  unsigned int* jcount;                // [3] the send's tickets (joint_send_end): zero between launches
+  unsigned long long per_block_ns;     // the finish's allowance per earlier non-empty block of the batch
+};
+
+// The send's end for call jb (thread 0): its door after call jb - 1's, then the ticket. The doors go out in seq order:
+// the RTX poller serves the oldest request above the last one it served, so a later seq seen first would make it pass
+// over the earlier one for good (today's sends publish in order by running one after the other). CTAs take their
+// calls in the order they started (jcount[1]), so the CTA a wait is for is already running. The last CTA to end moves
+// the state's seq past the batch, after every CTA has read it, and clears the words for the next launch.
+//   jcount[0]: CTAs ended, jcount[1]: CTAs started, jcount[2]: the call whose turn it is to publish
+__device__ __forceinline__ void joint_send_end(const JointArgs& ja, int jb, unsigned long long seq0, uint8_t* door,
+                                               unsigned long long tag) {
+  while (ld_acquire_gpu_u32(ja.jcount + 2) != (uint32_t)jb) {
+  }
+  unsigned long long tp = 0;
+  if (tag != 0) {
+    st_release_sys_u64(door, tag);
+    tp = globaltimer();
+  }
+  ja.jtags[jb] = tag;
+  ja.jtpub[jb] = tp;
+  st_release_gpu_u32(ja.jcount + 2, (uint32_t)jb + 1u);   // the next call's turn, after this call's door and words
+  __threadfence();
+  if (atomicAdd(ja.jcount, 1u) == (unsigned)(ja.nb - 1)) {
+    __threadfence();
+    GbState* st = ja.blk[0].st;
+    const volatile unsigned long long* vt = ja.jtags;
+    const volatile unsigned long long* vp = ja.jtpub;
+    const unsigned long long last = vt[ja.nb - 1];
+    unsigned long long tmax = 0;
+    for (int j = 0; j < ja.nb; j++) tmax = max(tmax, (unsigned long long)vp[j]);
+    st->seq = seq0 + (unsigned long long)ja.nb;
+    st->tag = last;                  // as after today's sends: the last call's tag (0 if it was empty)
+    if (tmax != 0) st->t_pub = tmax;
+    ja.jcount[1] = 0u;
+    ja.jcount[2] = 0u;
+    ja.jcount[0] = 0u;
+  }
+}
+
+template <int VAR>
+__global__ void __launch_bounds__(THREADS) band_qsend_joint(const JointArgs ja) {
+  pdl_enter();
+  __shared__ int jb_s;
+  __shared__ unsigned long long seq0_s;
+  if (threadIdx.x == 0) {
+    jb_s = (int)atomicAdd(ja.jcount + 1, 1u);   // this CTA's call: in the order the CTAs started (joint_send_end)
+    seq0_s = ja.blk[0].st->seq;                 // read once at entry; only the batch's last CTA moves it
+  }
+  __syncthreads();
+  const int jb = jb_s;
+  const FusedArgs& a = ja.blk[jb];
+  __shared__ __align__(128) uint8_t rows_s[VAR == 0 ? 16 : MT * ROW_IN];
+  __shared__ int e_s[NPMAX], b_s[NPMAX], f_s[NPMAX], p_s[NPMAX];
+  __shared__ float w_s[NPMAX], sc_s[NPMAX];
+  __shared__ __align__(16) int call_s[CALL_INTS];
+  __shared__ int n_first;
+  const int tid = threadIdx.x, T = min(max(a.T, 1), MT), NP = T * 16;
+  if (tid < NPMAX) {
+    int e = -1, b = -1;
+    float w = 0.f;
+    if (tid < NP) {
+      e = a.ids[tid];
+      w = a.w[tid];
+      if (e >= 0 && e < 896 && a.row_map[e] < 0) b = a.band_map[e];
+    }
+    e_s[tid] = e; w_s[tid] = w; b_s[tid] = b >= 0 ? b : -1;
+  }
+  if (tid < CALL_INTS) call_s[tid] = 0;
+  __syncthreads();
+  if (tid < NPMAX) {
+    int first = 0;
+    float sc = -INFINITY;
+    if (b_s[tid] >= 0) {
+      first = 1;
+      const int e = e_s[tid];
+      for (int j = 0; j < NP; j++)
+        if (b_s[j] >= 0 && e_s[j] == e) {
+          if (j < tid) first = 0;
+          sc = fmaxf(sc, w_s[j]);
+        }
+    }
+    f_s[tid] = first; sc_s[tid] = sc;
+  }
+  __syncthreads();
+  if (tid < NPMAX) {
+    int pos = -1;
+    if (b_s[tid] >= 0) {
+      pos = 0;
+      const float sc = sc_s[tid];
+      const int e = e_s[tid];
+      for (int j = 0; j < NP; j++)
+        if (f_s[j] && (sc_s[j] > sc || (sc_s[j] == sc && e_s[j] < e))) pos++;
+    }
+    p_s[tid] = pos;
+  }
+  if (tid == 0) {
+    int n = 0;
+    for (int j = 0; j < NP; j++) n += f_s[j];
+    n_first = n;
+  }
+  __syncthreads();
+  if (a.prior_on) prior_places(a, NP, e_s, b_s, w_s, f_s, sc_s, p_s);
+  const int cap = (a.flags >> 16) & 0xFF;
+  const int ne = (cap > 0 && cap < NE) ? cap : NE;
+  const int n_exp = min(n_first, ne);
+  if (a.served != nullptr && tid < NP) a.served[tid] = (b_s[tid] >= 0 && p_s[tid] < ne) ? 1 : 0;
+  if (tid == 0 && a.stats != nullptr) {
+    int served = 0, past = 0, all = 0;
+    for (int j = 0; j < NP; j++) {
+      all += e_s[j] >= 0;
+      if (b_s[j] >= 0) { if (p_s[j] < ne) served++; else past++; }
+    }
+    atomicAdd(a.stats + 0, served); atomicAdd(a.stats + 1, past); atomicAdd(a.stats + 2, all);
+  }
+  const unsigned long long seq0 = seq0_s;
+  if (n_exp == 0) {                    // nothing goes out (its seq stays unused); the finish sees tag 0 (status empty)
+    if (tid == 0) joint_send_end(ja, jb, seq0, nullptr, 0);
+    return;
+  }
+  if (tid == 0) {
+    call_s[0] = n_exp; call_s[1] = T; call_s[2] = a.flags & 0xFFFF; call_s[3] = a.sf_min;
+    call_s[4] = __float_as_int(a.alpha); call_s[5] = __float_as_int(a.beta);
+  }
+  __syncthreads();
+  if (tid < NP && b_s[tid] >= 0 && p_s[tid] < ne) {
+    const int p = p_s[tid];
+    if (f_s[tid]) call_s[8 + p] = b_s[tid];
+    call_s[8 + NE + p * MT + tid / 16] = __float_as_int(w_s[tid]);
+  }
+  __syncthreads();
+  const unsigned long long seq = seq0 + 1 + (unsigned long long)jb;
+  uint8_t* rq = a.seg + OFF_REQ + (seq % NSLOT) * REQ_BYTES;
+  if (tid < CALL_BYTES / 16)
+    reinterpret_cast<uint4*>(rq + REQ_CALL)[tid] = reinterpret_cast<const uint4*>(call_s)[tid];
+  uint8_t* const rows_dst = VAR == 0 ? rq + REQ_ROWS : rows_s;
+  for (int blk = tid; blk < T * (H / 32); blk += THREADS) {
+    const int g = blk / (H / 32), b = blk % (H / 32);
+    const uint4* xp = reinterpret_cast<const uint4*>(a.x + (size_t)g * H + b * 32);
+    float v[32];
+#pragma unroll
+    for (int q = 0; q < 4; q++) {
+      const uint4 u = xp[q];
+      const uint32_t wd[4] = {u.x, u.y, u.z, u.w};
+#pragma unroll
+      for (int r = 0; r < 4; r++) {
+        v[q * 8 + 2 * r] = __uint_as_float(wd[r] << 16);
+        v[q * 8 + 2 * r + 1] = __uint_as_float(wd[r] & 0xFFFF0000u);
+      }
+    }
+    float amax = 0.f;
+#pragma unroll
+    for (int i = 0; i < 32; i++) amax = fmaxf(amax, fabsf(v[i]));
+    const int code = max((int)((__float_as_uint(amax) + 0x1FFFFFu) >> 23) - 8, 0);
+    const float inv = __uint_as_float((uint32_t)(254 - code) << 23);
+    uint8_t* row = rows_dst + (size_t)g * ROW_IN;
+    const int k0 = b * 32, base = (k0 / 128) * 128 + ((k0 % 128) / 32) * 8;
+#pragma unroll
+    for (int h = 0; h < 2; h++)
+#pragma unroll
+      for (int c = 0; c < 4; c++) {
+        uint32_t word = 0;
+#pragma unroll
+        for (int j = 0; j < 4; j++)
+          word |= (uint32_t)__nv_cvt_float_to_fp8(v[16 * h + 4 * c + j] * inv, __NV_SATFINITE, __NV_E4M3) << (8 * j);
+        *reinterpret_cast<uint32_t*>(row + base + 32 * c + 4 * h) = word;
+      }
+    row[H + b] = (uint8_t)code;
+  }
+  if constexpr (VAR == 0) {           // the same steps as band_qsend_t without the test stamps
+    fence_sys();
+    __syncthreads();
+  } else if constexpr (VAR == 1) {
+    __syncthreads();
+    const int n16 = T * (ROW_IN / 16);
+    const uint4* src = reinterpret_cast<const uint4*>(rows_s);
+    uint4* dst = reinterpret_cast<uint4*>(rq + REQ_ROWS);
+    for (int i = tid; i < n16; i += THREADS) dst[i] = src[i];
+    fence_sys();
+    __syncthreads();
+  } else {
+    asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+    if (tid < CALL_BYTES / 16) fence_sys();
+    __syncthreads();
+    if (tid == 0) {
+      for (int g = 0; g < T; g++)
+        bulk_store_row(rq + REQ_ROWS + (size_t)g * ROW_IN, rows_s + (size_t)g * ROW_IN, ROW_IN);
+      asm volatile("cp.async.bulk.commit_group;" ::: "memory");
+      asm volatile("cp.async.bulk.wait_group 0;" ::: "memory");
+      asm volatile("fence.proxy.async.global;" ::: "memory");
+      fence_sys();
+    }
+  }
+  if (tid == 0)
+    joint_send_end(ja, jb, seq0, a.seg + OFF_DOOR + DOOR_REQ + 8 * (seq % NSLOT),
+                   make_tag(seq, (uint32_t)a.layer, (uint32_t)T));
+}
+
+// Block j: band_finish_bf16 for verify block j's call, its tag from jtags[j]. The deadline: today's bound from the
+// block's own start (timeout_ns) and, besides it, timeout_ns + per_block_ns per earlier non-empty block of the batch
+// from block j's publish time: the RTX serves a batch's calls one after the other (~47-49 us each), so a later block's
+// result needs the earlier ones' service time on top of its own, which today's serial finishes gave it by waiting one
+// after the other. The block gives up only when both have passed, so it never waits less than today's bound.
+__global__ void __launch_bounds__(THREADS) band_finish_joint(const JointArgs ja) {
+  const int jb = blockIdx.x;
+  const FusedArgs& a = ja.blk[jb];
+  pdl_enter();
+  __shared__ unsigned long long sh[4];
+  const int tid = threadIdx.x;
+  GbState* st = a.st;
+  const unsigned long long tag = ja.jtags[jb], tpub = ja.jtpub[jb];
+  uint8_t* res = a.seg + OFF_RES + (tag_seq(tag) % NSLOT) * RES_BYTES;
+  if (tid == 0) {
+    int k = 0;
+    for (int i = 0; i < jb; i++) k += ja.jtags[i] != 0;
+    const unsigned long long t0 = globaltimer();
+    const unsigned long long qbound = a.timeout_ns + (unsigned long long)k * ja.per_block_ns;
+    unsigned long long status = ST_TIMEOUT;
+    if (tag == 0) {
+      status = ST_EMPTY;
+    } else if (ld_acquire_sys_u64(a.seg + OFF_STATE + STATE_RUNNING) == 0 && ld_acquire_sys_u64(res + RES_TAG) != tag) {
+      status = ST_DOWN;
+    } else {
+      for (;;) {
+        if (ld_acquire_sys_u64(res + RES_TAG) == tag) {
+          const unsigned long long rs = ld_acquire_sys_u64(res + RES_STATUS);
+          status = (rs & RES_ERROR) ? ST_ERROR : (rs & RES_EMPTY) ? ST_EMPTY : ST_ADDED;
+          break;
+        }
+        const unsigned long long now = globaltimer();
+        if (now - t0 > a.timeout_ns && (tpub == 0 || now < tpub || now - tpub > qbound)) break;
+      }
+    }
+    sh[0] = status;
+  }
+  __syncthreads();
+  const unsigned long long status = sh[0];
+  if (a.msum != nullptr || a.rstd != nullptr) {
+    __shared__ float rsum[MT];
+    constexpr int TURNS4 = (MT * (H / 8) + THREADS - 1) / THREADS;
+    if (tid < MT) rsum[tid] = 0.f;
+    __syncthreads();
+    const bool added = status == ST_ADDED;
+    const int T = min(max(a.T, 1), MT), n8 = T * (H / 8);
+    constexpr int PASS = 4;
+    for (int base = 0; base < TURNS4; base += PASS) {
+      uint4 r0[PASS], r1[PASS], o[PASS];
+      float4 m0[PASS], m1[PASS];
+#pragma unroll
+      for (int j = 0; j < PASS; j++) {
+        const int i = tid + (base + j) * THREADS;
+        if (base + j < TURNS4 && i < n8) {
+          if (added) {
+            r0[j] = ld_volatile_u4(res + RES_ROWS + 32 * (size_t)i);
+            r1[j] = ld_volatile_u4(res + RES_ROWS + 32 * (size_t)i + 16);
+          }
+          if (a.msum != nullptr) {
+            m0[j] = reinterpret_cast<const float4*>(a.msum)[2 * i];
+            m1[j] = reinterpret_cast<const float4*>(a.msum)[2 * i + 1];
+          }
+          o[j] = reinterpret_cast<const uint4*>(a.out)[i];
+        }
+      }
+#pragma unroll
+      for (int j = 0; j < PASS; j++) {
+        const int i = tid + (base + j) * THREADS;
+        float ss = 0.f;
+        if (base + j < TURNS4 && i < n8) {
+          float v[8];
+          uint32_t* ow = reinterpret_cast<uint32_t*>(&o[j]);
+#pragma unroll
+          for (int k = 0; k < 4; k++) {
+            v[2 * k] = __uint_as_float(ow[k] << 16);
+            v[2 * k + 1] = __uint_as_float(ow[k] & 0xFFFF0000u);
+          }
+          if (added) {
+            v[0] += __uint_as_float(r0[j].x); v[1] += __uint_as_float(r0[j].y);
+            v[2] += __uint_as_float(r0[j].z); v[3] += __uint_as_float(r0[j].w);
+            v[4] += __uint_as_float(r1[j].x); v[5] += __uint_as_float(r1[j].y);
+            v[6] += __uint_as_float(r1[j].z); v[7] += __uint_as_float(r1[j].w);
+          }
+          if (a.msum != nullptr) {
+            v[0] += m0[j].x; v[1] += m0[j].y; v[2] += m0[j].z; v[3] += m0[j].w;
+            v[4] += m1[j].x; v[5] += m1[j].y; v[6] += m1[j].z; v[7] += m1[j].w;
+          }
+#pragma unroll
+          for (int k = 0; k < 4; k++) {
+            const __nv_bfloat162 p = __floats2bfloat162_rn(v[2 * k], v[2 * k + 1]);
+            ow[k] = *reinterpret_cast<const uint32_t*>(&p);
+            const float lo = __uint_as_float(ow[k] << 16), hi = __uint_as_float(ow[k] & 0xFFFF0000u);
+            ss += lo * lo + hi * hi;
+          }
+          reinterpret_cast<uint4*>(a.out)[i] = o[j];
+        }
+        if (a.rstd != nullptr && base + j < TURNS4) {
+#pragma unroll
+          for (int off = 16; off > 0; off >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, off);
+          const int i0 = (tid & ~31) + (base + j) * THREADS;
+          if ((tid & 31) == 0 && i0 < n8) atomicAdd(&rsum[i0 / (H / 8)], ss);
+        }
+      }
+    }
+    __syncthreads();
+    if (a.rstd != nullptr && tid < T) a.rstd[tid] = rsqrtf(rsum[tid] / (float)H + a.eps);
+  } else if (status == ST_ADDED) {
+    constexpr int TURNS = (MT * (H / 8) + THREADS - 1) / THREADS;
+    const int n8 = (int)tag_rows(tag) * (H / 8);
+    uint4 r0[TURNS], r1[TURNS], o[TURNS];
+#pragma unroll
+    for (int j = 0; j < TURNS; j++) {
+      const int i = tid + j * THREADS;
+      if (i < n8) {
+        r0[j] = ld_volatile_u4(res + RES_ROWS + 32 * (size_t)i);
+        r1[j] = ld_volatile_u4(res + RES_ROWS + 32 * (size_t)i + 16);
+        o[j] = reinterpret_cast<const uint4*>(a.out)[i];
+      }
+    }
+#pragma unroll
+    for (int j = 0; j < TURNS; j++) {
+      const int i = tid + j * THREADS;
+      if (i < n8) {
+        const float rv[8] = {__uint_as_float(r0[j].x), __uint_as_float(r0[j].y), __uint_as_float(r0[j].z),
+                             __uint_as_float(r0[j].w), __uint_as_float(r1[j].x), __uint_as_float(r1[j].y),
+                             __uint_as_float(r1[j].z), __uint_as_float(r1[j].w)};
+        uint32_t* ow = reinterpret_cast<uint32_t*>(&o[j]);
+#pragma unroll
+        for (int k = 0; k < 4; k++) {
+          const float lo = __uint_as_float(ow[k] << 16) + rv[2 * k];
+          const float hi = __uint_as_float(ow[k] & 0xFFFF0000u) + rv[2 * k + 1];
+          const __nv_bfloat162 p = __floats2bfloat162_rn(lo, hi);
+          ow[k] = *reinterpret_cast<const uint32_t*>(&p);
+        }
+        reinterpret_cast<uint4*>(a.out)[i] = o[j];
+      }
+    }
+  }
+  __syncthreads();
+  if (tid == 0) {                      // the state block by atomics: the batch's blocks end in any order
+    if (ja.jstatus != nullptr) ja.jstatus[jb] = status;
+    atomicExch(&st->status, status);
+    const unsigned long long idx = atomicAdd(&st->idx, 1ULL);
+    if (status == ST_ADDED) atomicAdd(&st->n_added, 1ULL);
+    else if (status == ST_ERROR) atomicAdd(&st->n_error, 1ULL);
+    else if (status == ST_EMPTY) atomicAdd(&st->n_empty, 1ULL);
+    else if (status == ST_DOWN) atomicAdd(&st->n_down, 1ULL);
+    else {
+      atomicAdd(&st->n_timeout, 1ULL);
+      if (atomicExch(&st->late_tag, tag) != 0) atomicAdd(&st->n_lost, 1ULL);
+      atomicExch(&st->late_idx, idx);
+    }
+  }
+}
+
 int g_pdl = 1;
 
 // One CTA of THREADS, with programmatic stream serialization unless rtxband_fused_pdl(0) turned it off.
 int launch_pdl(void (*kernel)(const FusedArgs), const FusedArgs& args, cudaStream_t stream) {
   cudaLaunchConfig_t cfg = {};
   cfg.gridDim = dim3(1); cfg.blockDim = dim3(THREADS); cfg.dynamicSmemBytes = 0; cfg.stream = stream;
+  cudaLaunchAttribute attr[1];
+  attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+  attr[0].val.programmaticStreamSerializationAllowed = 1;
+  cfg.attrs = attr; cfg.numAttrs = g_pdl ? 1 : 0;
+  const cudaError_t e = cudaLaunchKernelEx(&cfg, kernel, args);
+  return e != cudaSuccess ? (int)e : (int)cudaGetLastError();
+}
+
+// The joint kernels: nb CTAs of THREADS, PDL as launch_pdl's
+int launch_joint(void (*kernel)(const JointArgs), const JointArgs& args, cudaStream_t stream) {
+  if (args.nb < 1 || args.nb > JMAX) return -1;
+  cudaLaunchConfig_t cfg = {};
+  cfg.gridDim = dim3(args.nb); cfg.blockDim = dim3(THREADS); cfg.dynamicSmemBytes = 0; cfg.stream = stream;
   cudaLaunchAttribute attr[1];
   attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
   attr[0].val.programmaticStreamSerializationAllowed = 1;
@@ -580,6 +964,30 @@ int rtxband_fused_stamps(void* host, int* ring, int* pts) {
 
 int rtxband_fused_finish(const RtxBandFused* a, void* stream) {
   return launch_pdl(band_finish_bf16, *reinterpret_cast<const FusedArgs*>(a), (cudaStream_t)stream);
+}
+
+// 1.6, J: a decode batch's band calls in one send launch and one finish launch (k31_engine/band.py Fused.qsend_joint /
+// finish_joint; K31_BAND_J). The argument block: JMAX call blocks as RtxBandFused, then the batch's fields.
+struct RtxBandJoint {
+  RtxBandFused blk[JMAX];
+  int nb, pad0;
+  void* jtags; void* jtpub; void* jstatus; void* jcount;
+  unsigned long long per_block_ns;
+};
+static_assert(sizeof(RtxBandJoint) == sizeof(JointArgs), "joint argument block");
+static_assert(sizeof(JointArgs) == 4 * 168 + 48, "joint argument block: k31_engine/band.py _Joint has the same bytes");
+
+int rtxband_fused_joint(void) { return JMAX; }    // this build has the joint kernels, for up to JMAX blocks
+
+int rtxband_fused_qsend_joint(const RtxBandJoint* a, void* stream, int variant) {
+  const JointArgs& j = *reinterpret_cast<const JointArgs*>(a);
+  if (variant == 1) return launch_joint(band_qsend_joint<1>, j, (cudaStream_t)stream);
+  if (variant == 2) return launch_joint(band_qsend_joint<2>, j, (cudaStream_t)stream);
+  return launch_joint(band_qsend_joint<0>, j, (cudaStream_t)stream);
+}
+
+int rtxband_fused_finish_joint(const RtxBandJoint* a, void* stream) {
+  return launch_joint(band_finish_joint, *reinterpret_cast<const JointArgs*>(a), (cudaStream_t)stream);
 }
 
 }  // extern "C"
