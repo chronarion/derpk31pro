@@ -5,19 +5,20 @@ answered right (average of three runs; Moonshot reports 94.2%, 186.5 of 198), at
 conversation and 111 for four at once, reading prompts at 3,200 to 4,100 tokens per second. A `fast` profile trades
 some of that closeness for over 100 tokens per second.
 
-**New in 1.4:** `fast` reads prompts about two thirds faster; decoding is about as fast as 1.3. While the RTX PRO 6000
-works through a prompt chunk, the engine no longer adds experts to it; those additions used to hold up the RTX's share
-of the chunk. `fast` and `fast-nortx` also catch up with `default` and `nortx`: 8,192-token prompt chunks (1.1), packed
-scale factors (1.2; 4,200 to 4,400 more experts on the GPUs or in CPU memory) and the refitted averages. `fast` now
-reads prompts at 3,775 / 3,990 tokens per second at 32K / 128K tokens (1.3: 2,246 / 2,371, measured in the same hour),
-and long prompts come out slightly closer to the official model, not further. For decoding, the int8 layers now read
-each weight once per step even with four conversations in flight, and the GB300 copies experts in from CPU memory on
-twice as many of its processors: the engine takes 1.5 / 3.1 / 5.4% more steps per second with 1 / 2 / 4 conversations.
-In tokens per second `fast` decodes 101.9 / 139.3 / 181.4 (1.3: 105.4 / 141.8 / 175.7, one run each); tokens per second
-also move with how many drafted tokens are accepted, which varied more between these runs than the engine's gain. The
-decode changes compute the same bits as before. Upgrading: pull and run `./build.sh`; `fast` and `fast-nortx` now need
-the packed record store and the refitted average table, like `default` and `nortx` (see [Getting
-started](#getting-started)).
+**New in 1.5:** `fast` decodes faster when several conversations are in flight: 158.0 / 209.8 tokens per second
+with 2 / 4 conversations (1.4: 141.2 / 183.0, measured in the same hour); with one it decodes as fast as 1.4.
+When conversations decode together, the GB300 now hands the RTX PRO 6000 all of their expert requests in one go
+before its own expert kernel starts, and takes the answers back in one go after it. Before, a request that was not on
+its way yet when that kernel started had to wait until it finished, because the kernel occupies every processor of
+the GB300 while it runs, and the RTX's answers came back late. Each answer still gets the same time to arrive as
+before. The experts compute the same results; one sum that feeds the next layer's normalization is now always added in
+the same order (it used to depend on timing), so an output can differ from 1.4's in the last bit, as it already could
+between two runs of 1.4. Prompts read as fast as in 1.4. Upgrading: pull and run `./build.sh`.
+
+**1.4:** `fast` reads prompts about two thirds faster (3,775 / 3,990 tokens per second at 32K / 128K; 1.3: 2,246 /
+2,371): while the RTX works through a prompt chunk, the engine no longer adds experts to it; `fast` and `fast-nortx`
+also use the 8,192-token chunks, packed scale factors and refitted averages of `default` and `nortx`. Upgrading from
+1.3 needs the packed record store and the refitted average table (see [Getting started](#getting-started)).
 
 **1.3:** the engine no longer depends on how fast or how tuned your model drive is to start up, and tells you when
 the drive slows it down (see [If the log warns about the model drive](#if-the-log-warns-about-the-model-drive)).
@@ -58,7 +59,7 @@ MegaMoE, the expert kernel from DeepGEMM, which computes a whole expert layer in
 |---|---|---|---|
 | `default` (GB300 + RTX PRO 6000) | 74.6 / 94.0 / 110.6 tokens/s (1.3) | 3,231 / 3,709 tokens/s (1.3) | 186.3 (runs: 186, 185, 188; 1.0) |
 | `nortx` (GB300 alone) | 72.0 / 86.4 / 108.9 tokens/s (1.3) | 3,822 / 4,100 tokens/s (1.3) | 183 (one run of 1.1; 1.0: 187.0, runs 188, 186); 1.2: 3 of 3 long-reasoning spot checks |
-| `fast` (GB300 + RTX PRO 6000) | 101.9 / 139.3 / 181.4 tokens/s (1.4) | 3,775 / 3,990 tokens/s (1.4) | not measured |
+| `fast` (GB300 + RTX PRO 6000) | 102.2 / 158.0 / 209.8 tokens/s (1.5) | 3,821 / 4,049 tokens/s (1.5) | not measured |
 | `fast-nortx` (GB300 alone) | 88.3 / not measured / not measured (before 1.4) | 2,246 / 2,215 tokens/s (before 1.4) | not measured |
 
 Every profile serves up to four conversations of up to 262,144 tokens each (a 260,000-token prompt reads at over
@@ -74,6 +75,10 @@ with the settings `fast` had before).
 | an early build of `fast` | 0.300 (4 at once) | 10.8 | 3.84 | 6 of 64 | 0.0896 / 0.0619 |
 | the official model, for scale | 0.003 | under 0.01 on science questions, up to 0.8 on chat | 0 | | 0 / 0 |
 
+- **What 1.5 re-measured:** `fast` against 1.4 on lil-bench in the same hour, one run each: decode 102.2 / 158.0
+  / 209.8 tokens/s at 1 / 2 / 4 conversations (1.4: 106.8 / 141.2 / 183.0; 42.31 engine steps per
+  second with one conversation, 1.4: 42.44), prompts 3,821 / 4,049 tokens/s at 32K / 128K (1.4: 3,906
+  / 4,080).
 - **What 1.4 re-measured:** `fast` against 1.3 on lil-bench in the same hour, one run each: decode 101.9 /
   139.3 / 181.4 tokens/s at 1 / 2 / 4 conversations (1.3: 105.4 / 141.8 / 175.7; 42.00 engine steps per
   second against 41.38 for one conversation), prompts 3,775 / 3,990 tokens/s at 32K / 128K (1.3: 2,246 /
@@ -414,6 +419,7 @@ compared only within one protocol. Most of this history built what are now the `
 | **Resident caps** | In the least sensitive layers a token's weaker picks get the expert's average even when the expert is in GPU memory, so MegaMoE reads fewer experts per step (`policy-joint15.json`). | 38.1 to 40.4 steps per second (+6%); the KLD it costs is in [Policies](#policies). |
 | **int8 layers take several conversations at once (1.4)** | The int8 GEMV took at most 8 rows per launch, so with two conversations in flight (10 rows) it read every weight twice and with four (20 rows) three times. It now takes up to 32 rows in one launch, as tiles of 8 rows that share one pass over the weights; each tile adds the same products in the same order as an 8-row launch did, so every row gets the same bits (`K31_I8_ROWS`). The routed experts' up-projection also adds the shared experts' output as it writes its result, with the same rounding (`K31_I8_ACC`). | Against 1.3 in the same hour (`fast`, two starts each): engine steps per second +0.8% with one conversation, +2.6% with two and +5.2% with four. |
 | **Copying experts in on more of the GPU (1.4)** | The GB300 copies a decode step's 2-bit experts from CPU memory on 48 of its processors instead of 24 (`K31_STAGER_SMS`; prompt chunks keep 24) and expands their codes with shifts and masks instead of a table (`K31_STAGER_SWAR`, the same bytes); the sparse-attention layers start their key projection beside the attention instead of after it (`K31_DSA_WKV_EARLY`, the same call). | Together +1.6% steps per second with one conversation, against the same tree without them in the same hour. |
+| **The RTX's requests of several conversations in one go (1.5)** | With several conversations in flight the engine runs one expert kernel per layer for all of them and sent each conversation's request to the RTX one after another; a request that had not reached a processor when that kernel started waited until the kernel ended, because the kernel fills every processor while it runs. The requests now go out in one launch that the expert kernel waits for, and the answers come back in one launch that adds every conversation's rows at once (`K31_BAND_J`). Each answer gets the same time to arrive as before: the next conversation's wait starts when the previous one's answer is in, as when the answers were collected one after another. | Engine steps per second against 1.4 in the same hour: -0.3% / +6.4% / +8.2% with 1 / 2 / 4 conversations (43.29 / 59.44 / 78.75 to 43.16 / 63.22 / 85.21); the RTX's late answers as rare as before (134 in about 632,000 requests). On lil-bench: -4% / +12% / +15% tokens per second. |
 
 ### Reading prompts
 
@@ -569,6 +575,7 @@ overridden when starting (`K31_X=... engine/k31.sh up`).
 | `K31_BULK_RES_PAUSE` | `feed` | while the RTX reads a prompt chunk, no new band entries (`bank`, `swaps`: no CPU-memory refreshes, no moves into GPU memory; empty: none paused); a runtime flag (1.4) |
 | `K31_I8_ROWS`, `K31_I8_ACC` | 32, on | the most rows one int8 launch takes (8: 1.3's launches; the same bits either way); the routed up-projection adds the shared experts' output in its own kernel (1.4) |
 | `K31_STAGER_SMS`, `K31_STAGER_SMS_EAGER`, `K31_STAGER_SWAR`, `K31_DSA_WKV_EARLY` | 48, 24, on, on | processors copying a decode step's CPU-memory experts (prompt chunks: 24); the codes expanded by shifts and masks (the same bytes); the sparse-attention key projection beside the attention (1.4) |
+| `K31_BAND_J`, `K31_BAND_FUSED_LIB` | on, `librtxband_fused_j.so` | a decode batch's RTX requests in one launch before the expert kernel and their answers in one launch after it (0 or `librtxband_fused_v4.so`: one request and one answer at a time, as 1.4) (1.5) |
 | `K31_ODIRECT` | on | expert records are read with O_DIRECT (whole records at once, no page cache); off, or where the file system refuses it, buffered reads that ask for every 128 KiB piece at once (`K31_READ_PIECE_KB`), so the host's read-ahead settings do not matter |
 | `K31_STORE_CHECK`, `K31_STORE_CHECK_S` | on, 3.5 | the drive check at start and its time limit in seconds; `K31_STORE_NOTE_GBS`, `K31_STORE_WARN_GBS`, `K31_STORE_WARN_MS` (6, 3, 15) set when the log speaks up |
 | `K31_READ_LAG_S`, `K31_CAPTURE_DRAIN_S` | 0.25, 120 | reads in flight are limited so a promotion lands within about this long on a slow drive; how long start-up waits for reads still in flight before CUDA graph capture |
@@ -728,6 +735,9 @@ Papers behind what ships:
   Novices for Structured Pruning of MoE](https://arxiv.org/abs/2507.00390).
 - Judging a compressed model by how far its token probabilities move, not only by accuracy: Dutta et al., [Accuracy
   is Not All You Need](https://arxiv.org/abs/2407.09141).
+- Why a short kernel waits behind one that fills every processor (a kernel's blocks start only when a processor has
+  room for all of their threads): Qiang et al., [Understanding GPU Megakernels: Why Residency Can
+  Mislead](https://arxiv.org/abs/2611.00495).
 
 Storing the experts' scale factors in fewer bits without loss ([Packed scale factors](#packed-scale-factors), 1.2) is the idea of
 MXFP4-CSF in Local Inference Lab's
