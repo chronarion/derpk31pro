@@ -131,6 +131,14 @@ up() {
   for p in $MODEL $NATIVE ${DRAFTS:+$DRAFT} $HI2_DIR ${MEANS_DIR:+$MEANS_DIR}; do   # docker would create missing paths as root
     [ -e "$p" ] || { log "missing $p"; return 1; }
   done
+  # K31_MM_ALLT=1 / K31_MM_FEW_COMBINE=1 (1.6, K: designs C1 / C3): the K build of the fork's two headers
+  # (overlay/megamoe_k31_k: overlay/megamoe_k31's plus C1's and C3's blocks, a separate JIT instantiation of every
+  # MegaMoE kernel); without the flags the fork's headers as they are (v1.4's)
+  FORK_INC=$D/overlay/megamoe_k31/include/deep_gemm
+  if [ "${K31_MM_ALLT:-0}" = 1 ] || [ "${K31_MM_FEW_COMBINE:-0}" = 1 ]; then
+    [ -n "${MEGAMOE_FORK:-}" ] || { log "K31_MM_ALLT / K31_MM_FEW_COMBINE need MEGAMOE_FORK=1 (C1 / C3 are built into the fork's headers)"; return 1; }
+    FORK_INC=$D/overlay/megamoe_k31_k/include/deep_gemm
+  fi
   band_up || { log "the band sidecar did not start"; return 1; }
   log "starting: profile $PROFILE, model $MODEL, mode ${K31_MODE:-hbm}, port $PORT"
   docker run -d --name $NAME --restart no --device nvidia.com/gpu=$GB --ipc host --network host \
@@ -143,7 +151,7 @@ up() {
     -e K31_PROMOTE=${K31_PROMOTE:-0} -e K31_HALFLIFE=${K31_HALFLIFE:-32} -e K31_DG_SMS=${K31_DG_SMS:-0} \
     -e K31_MERGE_BLOCKS=${K31_MERGE_BLOCKS:-152} -e K31_TIMING=${K31_TIMING:-1} \
     ${OVERLAY:+-v $OVERLAY:/usr/local/lib/python3.12/dist-packages/vllm/third_party/deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe_situ.cuh:ro} \
-    ${MEGAMOE_FORK:+-v $D/overlay/megamoe_k31/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe_situ.cuh:/usr/local/lib/python3.12/dist-packages/vllm/third_party/deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe_situ.cuh:ro -v $D/overlay/megamoe_k31/include/deep_gemm/scheduler/mega_moe.cuh:/usr/local/lib/python3.12/dist-packages/vllm/third_party/deep_gemm/include/deep_gemm/scheduler/mega_moe.cuh:ro} \
+    ${MEGAMOE_FORK:+-v $FORK_INC/impls/sm100_fp8_fp4_mega_moe_situ.cuh:/usr/local/lib/python3.12/dist-packages/vllm/third_party/deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe_situ.cuh:ro -v $FORK_INC/scheduler/mega_moe.cuh:/usr/local/lib/python3.12/dist-packages/vllm/third_party/deep_gemm/include/deep_gemm/scheduler/mega_moe.cuh:ro} \
     -e PYTHONPATH=/engine/hook:/engine -e K31_ENGINE=1 -e K31_MODE=${K31_MODE:-hbm} -e K31_NATIVE=/native \
     -e K31_RANK=${K31_RANK:-/rank/rank-native.json} -e K31_HBM=${K31_HBM:-115} ${K31_ROWMAP:+-e K31_ROWMAP=$K31_ROWMAP} \
     -e HF_HUB_OFFLINE=1 -e VLLM_LOGGING_LEVEL=INFO -e PYTHONUNBUFFERED=1 ${EXTRA:-} \

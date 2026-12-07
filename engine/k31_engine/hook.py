@@ -1414,6 +1414,14 @@ def _bind(runner) -> None:
         from vllm.utils.deep_gemm import _import_deep_gemm
         sf6rows.check_fork(os.path.dirname(os.path.abspath(_import_deep_gemm().__file__)))
         _LOG("K31_SF6: expert rows with 6-bit scale codes (17,289,216 B per row instead of 17,547,264)")
+    from . import k31x
+    if k31x.env_flags():                                 # 1.6, K: C1 / C3 are compiled into the K build only
+        if not SF6:
+            raise RuntimeError("K31_MM_ALLT / K31_MM_FEW_COMBINE need K31_SF6=1 (the K31X block follows sf6's clone table)")
+        hdr = k31x.header_check()
+        _LOG(f"K (1.6): K31X block in every layer's clone table, flags {k31x.env_flags()} "
+             f"(C1 all-token head: {bool(k31x.env_flags() & k31x.ALLT)}, C3 few-CTA combine: "
+             f"{bool(k31x.env_flags() & k31x.FEW_COMBINE)}); the K build of the fork's headers ({hdr})")
     if MODE == "staged":
         from .stager import Stager
         layout = json.load(open(os.path.join(HI2, "layout.json")))

@@ -281,7 +281,8 @@ def pinned_like(t, rows=None):
 def make_ids(T, n_rows, nd, valid, gen, kind="cyc", lo=0):
     """[T, 16] int64 routing over rows lo..lo+n_rows-1. cyc: `valid` picks per row cycling over exactly
     `nd` distinct rows (distinct within a row), the other picks -1 (cut). rnd: every row draws `valid` distinct rows
-    of a pool of `nd` at random and the picks sit at random slots. cutrow: cyc with the middle row cut entirely (a
+    of a pool of `nd` at random (all `nd` when the pool is smaller) and the picks sit at random slots. cutrow: cyc with
+    the middle row cut entirely (a
     token whose picks are all cut). valid = 0: every pick cut (a call with no task at all)."""
     ids = torch.full((T, K), -1, dtype=torch.int64, device=dev)
     if valid == 0 or nd == 0:
@@ -292,9 +293,10 @@ def make_ids(T, n_rows, nd, valid, gen, kind="cyc", lo=0):
         if kind == "cutrow":
             ids[T // 2] = -1
     else:
+        v = min(valid, nd)                          # a pool smaller than `valid` (k31x_test's T = 1 calls): all of it
         for t in range(T):
-            pick = pool[torch.randperm(nd, device=dev, generator=gen)[:valid]]
-            slot = torch.randperm(K, device=dev, generator=gen)[:valid]
+            pick = pool[torch.randperm(nd, device=dev, generator=gen)[:v]]
+            slot = torch.randperm(K, device=dev, generator=gen)[:v]
             ids[t, slot] = pick
     return ids
 

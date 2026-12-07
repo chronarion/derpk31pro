@@ -64,13 +64,21 @@ def attach(mod, coded13: torch.Tensor, coded2: torch.Tensor) -> None:
     assert coded13.shape[1] == row_bytes(raws[0]) and coded2.shape[1] == row_bytes(raws[1]), "coded row sizes"
     shapes = [tuple(r.shape[1:]) for r in raws]                       # (N, KB) of the two matrices
     spans = [sf6.span(c, rows, r.shape, r.stride()) for c, r in zip((coded13, coded2), raws)]
-    tbl = torch.zeros(sf6.CLONE_BYTES + sf6.TAIL_BYTES, dtype=torch.uint8, device=dev)
+    # (1.6, K: with K31_MM_ALLT / K31_MM_FEW_COMBINE, room for the K build's K31X block after the tail, k31x.py; without
+    # them the table and control words are v1.4's)
+    from . import k31x
+    assert k31x.OFFSET == sf6.CLONE_BYTES + sf6.TAIL_BYTES, "k31x.OFFSET: the clone table's layout changed"
+    k31 = k31x.env_flags()
+    tbl = torch.zeros(sf6.CLONE_BYTES + sf6.TAIL_BYTES + (k31x.EXT_BYTES if k31 else 0), dtype=torch.uint8, device=dev)
     assert tbl.data_ptr() % 128 == 0, "the clone table must be 128-byte aligned"
     # no host rows here: the two host maps are never loaded through; they are encoded over the HBM banks
-    sf6.write_tail(tbl[sf6.CLONE_BYTES:], coded13, coded2, coded13, coded2, shapes[0], shapes[1])
+    sf6.write_tail(tbl[sf6.CLONE_BYTES:sf6.CLONE_BYTES + sf6.TAIL_BYTES], coded13, coded2, coded13, coded2, shapes[0],
+                   shapes[1])
+    if k31:
+        k31x.write(tbl, k31)
     buf = torch.zeros(HDR + rows, dtype=torch.int32, device=dev)
     buf[0] = MAGIC
-    buf[11] = sf6.ctl_word(prof=False)
+    buf[11] = sf6.ctl_word(prof=False) | (k31x.CTL_BIT if k31 else 0)
     buf[:HDR].view(torch.int64)[7] = tbl.data_ptr()
     for name, span in zip(("w13_weight_scale", "w2_weight_scale"), spans):
         if isinstance(mod, torch.nn.Module):
