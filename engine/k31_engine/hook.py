@@ -1612,6 +1612,8 @@ def _bind_joint(dev, layout) -> None:
             if fz is None or not getattr(fz, "has_joint", False) or not TAIL1:
                 raise RuntimeError("K31_BAND_J needs the fused band library with the joint kernels "
                                    "(K31_BAND_FUSED_LIB=librtxband_fused_j.so) and K31_TAIL1=1")
+            _LOG(f"K31_BAND_J: level 2's band calls in one send and one finish launch ({fz.lib_path}; send variant "
+                 f"{fz.qsend_v}, the finish's allowance {fz.per_block_ns / 1000:.0f} us per earlier call)")
     e4 = split_blocks(4 * _SPLIT["P"], _SPLIT["block"], _SPLIT["rows"])
     _LOG(f"K31_DECODE_JOINT={DECODE_JOINT}: decode batches of {_SPLIT['rows'] + 1}..{SPLIT_MAX} rows share the dense "
          f"parts of a MoE layer per chunk of <= {JOINT_DENSE_ROWS} rows"

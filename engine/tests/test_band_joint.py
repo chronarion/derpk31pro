@@ -17,7 +17,7 @@ send and finish (band_qsend / band_finish_bf16, one call at a time), on a fake m
   send after a PDL predecessor that writes every call's inputs only after letting the send start (the plans are made
   from the old inputs first and again after the wait): today's bytes for the new inputs, eagerly and in a graph.
   python3 tests/test_band_joint.py   (GB300 alone; K31_BAND_FUSED_LIB = the joint build, default
-  /engine/band/librtxband_fused_j.so)
+  /engine/band/librtxband_fused_j.so; BJ_S1=0: J alone (variants 0-2, sections 2-4), BJ_S1=only: S1 alone (variant 3, 1b))
 Exit 0 and "BAND JOINT TEST: PASS".
 """
 import ctypes
@@ -95,7 +95,11 @@ def door(seq):
 bad_send, n_send = [], 0
 CASES = (([5], [], False), ([5, 5], [], True), ([5, 5], [1], False), ([5, 5, 5], [0], True), ([5, 5, 5, 5], [], False),
          ([5, 5, 5, 5], [2], True), ([3, 7], [], False), ([5, 5, 5, 5], [0, 1, 2, 3], False), ([8, 1, 4], [], True))
-VARIANTS = (0, 1, 2, 3) if fz.has_s1 else (0, 1, 2)          # 3: S1's joint send (band_qsend_joint_s1)
+# BJ_S1: 1 (default) J and S1, 0 J alone (variants 0-2, sections 2-4), only S1 alone (variant 3 and 1b), so that a
+# window can gate J's arms and S1's on separate runs
+BJ_S1 = os.environ.get("BJ_S1", "1")
+VARIANTS = ((3,) if BJ_S1 == "only" else (0, 1, 2, 3) if BJ_S1 == "1" else (0, 1, 2)) if fz.has_s1 else (0, 1, 2)
+assert BJ_S1 != "only" or fz.has_s1, f"BJ_S1=only: {LIB} has no S1 send"
 for variant in VARIANTS:
     fz.qsend_v = variant
     for rep in range(3):
@@ -160,10 +164,11 @@ for variant in VARIANTS:
                                    f"{int((rows != ref[k][1]).sum())} rows)")
             if why:
                 bad_send.append((variant, sizes, empties, prior, why[:3]))
-check("joint send = today's send per call: work list and rows in slot seq0 + 1 + j, tags and doors, empty calls "
-      f"publish nothing, doors in seq order, served flags by row, stats, the state's seq / tag / t_pub, tickets cleared "
-      f"(variants {' / '.join(map(str, VARIANTS))}, B 1-4, prior on / off)", not bad_send,
-      f"({n_send} batches; differ: {bad_send[:3]})")
+for variant in VARIANTS:                              # one line per variant: J's arms use 0, S1's 3
+    bad_v = [b for b in bad_send if b[0] == variant]
+    check(f"joint send v{variant} = today's send per call: work list and rows in slot seq0 + 1 + j, tags and doors, "
+          "empty calls publish nothing, doors in seq order, served flags by row, stats, the state's seq / tag / t_pub, "
+          "tickets cleared (B 1-4, prior on / off)", not bad_v, f"({n_send // len(VARIANTS)} batches; differ: {bad_v[:3]})")
 fz.set_prior(None)
 fz.qsend_v = 0
 
@@ -265,7 +270,7 @@ def joint_race(sizes, graph, delay_ns=40000):
     return why, int(lib.rtxband_fused_s1_replans())
 
 
-if fz.has_s1:
+if fz.has_s1 and BJ_S1 != "0":
     bad_r, rp_all = [], 0
     for sizes in ((5,), (5, 5), (5, 5, 5, 5), (3, 8, 1)):
         for graph in (False, True):
@@ -277,150 +282,151 @@ if fz.has_s1:
           "request bytes, tag, served flags and stats are today's for the new inputs, and the re-check made the plans "
           "again (eager and in a graph, B 1-4)", not bad_r, f"({rp_all} plans made again; differ: {bad_r[:3]})")
 
-# ---------------------------------------------------------------------------------------------------- 2. finishes
-bad_fin, n_fin = [], 0
-KINDS = (["added"], ["added", "added"], ["added", "empty-tag", "added"], ["error", "added", "empty-flag", "added"],
-         ["added", "timeout"], ["timeout", "added", "added", "timeout"], ["down", "down"], ["empty-tag"] * 4)
-for kinds in KINDS:
-    nb, T = len(kinds), 5
-    nt = nb * T
-    reset_seg(running=0 if "down" in kinds else 1)
-    seq0 = 9000 + 7 * nb
-    tags = []
-    for k, kind in enumerate(kinds):
-        seq = seq0 + 1 + k
-        tag = 0 if kind == "empty-tag" else make_tag(seq, 33, T)
-        tags.append(tag)
-        o = OFF_RES + (seq % 4) * RES_BYTES
-        if kind in ("added", "error", "empty-flag"):
-            u64[(o + RES_TAG) // 8] = tag
-            u64[(o + RES_STATUS) // 8] = {"added": 0, "error": 1, "empty-flag": 2}[kind]
-        rows = torch.randn(T, H, generator=g).float()
-        seg_h[o + RES_ROWS:o + RES_ROWS + rows.numel() * 4].view(torch.float32).copy_(rows.view(-1))
-    out0 = (torch.randn(nt, H, generator=g) * 0.3).to(torch.bfloat16).to(dev)
-    msum = (torch.randn(nt, H, generator=g) * 0.05).float().to(dev)
-    for mode in ("v4", "rstd", "plain"):
-        use_m, use_r = mode == "v4", mode != "plain"
-        # today: one finish per call after the other, its tag in the state (the hook's tag copy)
-        st.zero_()
-        st[W_SEQ] = seq0 + nb
-        o1 = out0.clone()
-        r1 = torch.full((nt,), float("nan"), device=dev)
-        st_t = []
-        for k in range(nb):
-            st[W_TAG] = tags[k]
-            fz.finish(o1[k * T:(k + 1) * T], msum=msum[k * T:(k + 1) * T] if use_m else None,
-                      rstd=r1[k * T:] if use_r else None, eps=1e-6)
+if BJ_S1 != "only":                                   # sections 2-4: J's finish, deadlines, graph
+    # ---------------------------------------------------------------------------------------------------- 2. finishes
+    bad_fin, n_fin = [], 0
+    KINDS = (["added"], ["added", "added"], ["added", "empty-tag", "added"], ["error", "added", "empty-flag", "added"],
+             ["added", "timeout"], ["timeout", "added", "added", "timeout"], ["down", "down"], ["empty-tag"] * 4)
+    for kinds in KINDS:
+        nb, T = len(kinds), 5
+        nt = nb * T
+        reset_seg(running=0 if "down" in kinds else 1)
+        seq0 = 9000 + 7 * nb
+        tags = []
+        for k, kind in enumerate(kinds):
+            seq = seq0 + 1 + k
+            tag = 0 if kind == "empty-tag" else make_tag(seq, 33, T)
+            tags.append(tag)
+            o = OFF_RES + (seq % 4) * RES_BYTES
+            if kind in ("added", "error", "empty-flag"):
+                u64[(o + RES_TAG) // 8] = tag
+                u64[(o + RES_STATUS) // 8] = {"added": 0, "error": 1, "empty-flag": 2}[kind]
+            rows = torch.randn(T, H, generator=g).float()
+            seg_h[o + RES_ROWS:o + RES_ROWS + rows.numel() * 4].view(torch.float32).copy_(rows.view(-1))
+        out0 = (torch.randn(nt, H, generator=g) * 0.3).to(torch.bfloat16).to(dev)
+        msum = (torch.randn(nt, H, generator=g) * 0.05).float().to(dev)
+        for mode in ("v4", "rstd", "plain"):
+            use_m, use_r = mode == "v4", mode != "plain"
+            # today: one finish per call after the other, its tag in the state (the hook's tag copy)
+            st.zero_()
+            st[W_SEQ] = seq0 + nb
+            o1 = out0.clone()
+            r1 = torch.full((nt,), float("nan"), device=dev)
+            st_t = []
+            for k in range(nb):
+                st[W_TAG] = tags[k]
+                fz.finish(o1[k * T:(k + 1) * T], msum=msum[k * T:(k + 1) * T] if use_m else None,
+                          rstd=r1[k * T:] if use_r else None, eps=1e-6)
+                torch.cuda.synchronize()
+                st_t.append(int(st[W_STATUS]))
+            cnt0 = st.cpu().clone()
+            # J: one launch, call j's tag from jbuf; publish time 1 ns (long past): the start-relative bound rules
+            st.zero_()
+            st[W_SEQ] = seq0 + nb
+            jbuf["tags"].copy_(torch.tensor(tags + [0] * (4 - nb), dtype=torch.int64))
+            jbuf["tpub"].fill_(1)
+            jbuf["status"].fill_(-1)
+            o2 = out0.clone()
+            r2 = torch.full((nt,), float("nan"), device=dev)
+            fz.finish_joint([(o2[k * T:(k + 1) * T], msum[k * T:(k + 1) * T] if use_m else None,
+                              r2[k * T:(k + 1) * T] if use_r else None) for k in range(nb)], jbuf, eps=1e-6)
             torch.cuda.synchronize()
-            st_t.append(int(st[W_STATUS]))
-        cnt0 = st.cpu().clone()
-        # J: one launch, call j's tag from jbuf; publish time 1 ns (long past): the start-relative bound rules
+            cnt1 = st.cpu().clone()
+            n_fin += 1
+            why = []
+            if not torch.equal(o1.view(torch.int16), o2.view(torch.int16)):
+                why.append(f"out: {int((o1.view(torch.int16) != o2.view(torch.int16)).sum())} differ")
+            if use_r and not torch.equal(r1.view(torch.int32), r2.view(torch.int32)):
+                why.append("rstd differs")
+            if jbuf["status"][:nb].tolist() != st_t:
+                why.append(f"statuses {st_t} vs {jbuf['status'][:nb].tolist()}")
+            for name, wd in COUNTERS.items():
+                if int(cnt0[wd]) != int(cnt1[wd]):
+                    why.append(f"{name} {int(cnt0[wd])} vs {int(cnt1[wd])}")
+            if why:
+                bad_fin.append((kinds, mode, why[:3]))
+    check("joint finish = today's finishes one after the other: rows (+ cut-mean sums), RMSNorm statistics, statuses "
+          "per call and the state's counters (added / timeout / error / empty / down / lost / idx)", not bad_fin,
+          f"({n_fin} batches; differ: {bad_fin[:3]})")
+
+
+    # ---------------------------------------------------------------------------------------------------- 3. deadlines
+    def timed_batch(empty0: bool, delay_cycles: int = 0) -> tuple:
+        """A two-call batch whose results never come: (statuses, the finish's span in us)."""
+        reset_seg()
         st.zero_()
-        st[W_SEQ] = seq0 + nb
-        jbuf["tags"].copy_(torch.tensor(tags + [0] * (4 - nb), dtype=torch.int64))
-        jbuf["tpub"].fill_(1)
-        jbuf["status"].fill_(-1)
-        o2 = out0.clone()
-        r2 = torch.full((nt,), float("nan"), device=dev)
-        fz.finish_joint([(o2[k * T:(k + 1) * T], msum[k * T:(k + 1) * T] if use_m else None,
-                          r2[k * T:(k + 1) * T] if use_r else None) for k in range(nb)], jbuf, eps=1e-6)
+        st[W_SEQ] = 100
+        b = []
+        for k in range(2):
+            ids, w = picks(5, empty0 and k == 0)
+            b.append((ids, w, torch.randn(5, H, generator=g).to(torch.bfloat16).to(dev), None))
+        fz.qsend_joint(b, row_map, band_map, None, 3, jbuf)
+        if delay_cycles:
+            torch.cuda._sleep(delay_cycles)
+        o3 = torch.zeros(10, H, dtype=torch.bfloat16, device=dev)
+        ev0, ev1 = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+        ev0.record()
+        fz.finish_joint([(o3[:5], None, None), (o3[5:], None, None)], jbuf)
+        ev1.record()
         torch.cuda.synchronize()
-        cnt1 = st.cpu().clone()
-        n_fin += 1
-        why = []
-        if not torch.equal(o1.view(torch.int16), o2.view(torch.int16)):
-            why.append(f"out: {int((o1.view(torch.int16) != o2.view(torch.int16)).sum())} differ")
-        if use_r and not torch.equal(r1.view(torch.int32), r2.view(torch.int32)):
-            why.append("rstd differs")
-        if jbuf["status"][:nb].tolist() != st_t:
-            why.append(f"statuses {st_t} vs {jbuf['status'][:nb].tolist()}")
-        for name, wd in COUNTERS.items():
-            if int(cnt0[wd]) != int(cnt1[wd]):
-                why.append(f"{name} {int(cnt0[wd])} vs {int(cnt1[wd])}")
-        if why:
-            bad_fin.append((kinds, mode, why[:3]))
-check("joint finish = today's finishes one after the other: rows (+ cut-mean sums), RMSNorm statistics, statuses "
-      "per call and the state's counters (added / timeout / error / empty / down / lost / idx)", not bad_fin,
-      f"({n_fin} batches; differ: {bad_fin[:3]})")
+        return jbuf["status"][:2].tolist(), ev0.elapsed_time(ev1) * 1000
 
 
-# ---------------------------------------------------------------------------------------------------- 3. deadlines
-def timed_batch(empty0: bool, delay_cycles: int = 0) -> tuple:
-    """A two-call batch whose results never come: (statuses, the finish's span in us)."""
+    per = fz.per_block_ns / 1000
+    spans = {}
+    for name, e0, delay in (("both sent", False, 0), ("call 0 empty", True, 0), ("finish 1 ms late", False, 2_000_000)):
+        sts, us = min((timed_batch(e0, delay) for _ in range(5)), key=lambda r: r[1])
+        spans[name] = (sts, us)
+    ok3 = spans["both sent"][0] == [1, 1] and 60 + per - 15 <= spans["both sent"][1] < 60 + per + 150
+    ok3 &= spans["call 0 empty"][0] == [3, 1] and 55 <= spans["call 0 empty"][1] < 60 + per - 20
+    ok3 &= spans["finish 1 ms late"][0] == [1, 1] and 55 <= spans["finish 1 ms late"][1] < 60 + per - 20
+    check(f"deadlines: a missing result gives up after today's bound (60 us), call 1 after call 0's allowance ({per:.0f} us "
+          "from its publish) too, not when call 0 was empty, and not when the finish starts long after the publish", ok3,
+          "(" + ", ".join(f"{k}: statuses {v[0]} span {v[1]:.0f} us" for k, v in spans.items()) + ")")
+
+    # ---------------------------------------------------------------------------------------------------- 4. a graph
     reset_seg()
-    st.zero_()
-    st[W_SEQ] = 100
-    b = []
-    for k in range(2):
-        ids, w = picks(5, empty0 and k == 0)
-        b.append((ids, w, torch.randn(5, H, generator=g).to(torch.bfloat16).to(dev), None))
-    fz.qsend_joint(b, row_map, band_map, None, 3, jbuf)
-    if delay_cycles:
-        torch.cuda._sleep(delay_cycles)
-    o3 = torch.zeros(10, H, dtype=torch.bfloat16, device=dev)
-    ev0, ev1 = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
-    ev0.record()
-    fz.finish_joint([(o3[:5], None, None), (o3[5:], None, None)], jbuf)
-    ev1.record()
+    gblocks = []
+    for k in range(3):
+        ids, w = picks(5, k == 1)
+        gblocks.append((ids, w, torch.randn(5, H, generator=g).to(torch.bfloat16).to(dev)))
+    served = torch.zeros(15, 16, dtype=torch.int32, device=dev)
+    outg = torch.zeros(15, H, dtype=torch.bfloat16, device=dev)
+
+
+    def step():
+        fz.qsend_joint([(i, w_, x_, served[5 * k:5 * k + 5]) for k, (i, w_, x_) in enumerate(gblocks)], row_map, band_map,
+                       None, 9, jbuf)
+        fz.finish_joint([(outg[5 * k:5 * k + 5], None, None) for k in range(3)], jbuf, timeout_us=5)
+
+
+    def fresh():
+        reset_seg()
+        st.zero_()
+        st[W_SEQ] = 300
+        served.zero_()
+        jbuf["tags"].zero_()
+
+
+    s = torch.cuda.Stream()
+    s.wait_stream(torch.cuda.current_stream())
+    fresh()
+    with torch.cuda.stream(s):
+        step()
+    torch.cuda.current_stream().wait_stream(s)
     torch.cuda.synchronize()
-    return jbuf["status"][:2].tolist(), ev0.elapsed_time(ev1) * 1000
-
-
-per = fz.per_block_ns / 1000
-spans = {}
-for name, e0, delay in (("both sent", False, 0), ("call 0 empty", True, 0), ("finish 1 ms late", False, 2_000_000)):
-    sts, us = min((timed_batch(e0, delay) for _ in range(5)), key=lambda r: r[1])
-    spans[name] = (sts, us)
-ok3 = spans["both sent"][0] == [1, 1] and 60 + per - 15 <= spans["both sent"][1] < 60 + per + 150
-ok3 &= spans["call 0 empty"][0] == [3, 1] and 55 <= spans["call 0 empty"][1] < 60 + per - 20
-ok3 &= spans["finish 1 ms late"][0] == [1, 1] and 55 <= spans["finish 1 ms late"][1] < 60 + per - 20
-check(f"deadlines: a missing result gives up after today's bound (60 us), call 1 after call 0's allowance ({per:.0f} us "
-      "from its publish) too, not when call 0 was empty, and not when the finish starts long after the publish", ok3,
-      "(" + ", ".join(f"{k}: statuses {v[0]} span {v[1]:.0f} us" for k, v in spans.items()) + ")")
-
-# ---------------------------------------------------------------------------------------------------- 4. a graph
-reset_seg()
-gblocks = []
-for k in range(3):
-    ids, w = picks(5, k == 1)
-    gblocks.append((ids, w, torch.randn(5, H, generator=g).to(torch.bfloat16).to(dev)))
-served = torch.zeros(15, 16, dtype=torch.int32, device=dev)
-outg = torch.zeros(15, H, dtype=torch.bfloat16, device=dev)
-
-
-def step():
-    fz.qsend_joint([(i, w_, x_, served[5 * k:5 * k + 5]) for k, (i, w_, x_) in enumerate(gblocks)], row_map, band_map,
-                   None, 9, jbuf)
-    fz.finish_joint([(outg[5 * k:5 * k + 5], None, None) for k in range(3)], jbuf, timeout_us=5)
-
-
-def fresh():
-    reset_seg()
-    st.zero_()
-    st[W_SEQ] = 300
-    served.zero_()
-    jbuf["tags"].zero_()
-
-
-s = torch.cuda.Stream()
-s.wait_stream(torch.cuda.current_stream())
-fresh()
-with torch.cuda.stream(s):
-    step()
-torch.cuda.current_stream().wait_stream(s)
-torch.cuda.synchronize()
-eager = (seg_h[OFF_REQ:OFF_REQ + 4 * REQ_BYTES].clone(), jbuf["tags"][:3].clone(), served.clone(), int(st[W_SEQ]),
-         seg_h[128:192].clone())
-gr = torch.cuda.CUDAGraph()
-with torch.cuda.graph(gr):
-    step()
-fresh()
-gr.replay()
-torch.cuda.synchronize()
-ok4 = torch.equal(seg_h[OFF_REQ:OFF_REQ + 4 * REQ_BYTES], eager[0]) and torch.equal(jbuf["tags"][:3], eager[1])
-ok4 &= torch.equal(served, eager[2]) and int(st[W_SEQ]) == eager[3] == 303 and torch.equal(seg_h[128:192], eager[4])
-ok4 &= int(jbuf["tags"][1]) == 0 and jbuf["count"].tolist() == [0, 0, 0, 0]
-check("a graph of [joint send, joint finish]: the same request bytes, doors, tags, served flags and state as eagerly",
-      ok4)
+    eager = (seg_h[OFF_REQ:OFF_REQ + 4 * REQ_BYTES].clone(), jbuf["tags"][:3].clone(), served.clone(), int(st[W_SEQ]),
+             seg_h[128:192].clone())
+    gr = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(gr):
+        step()
+    fresh()
+    gr.replay()
+    torch.cuda.synchronize()
+    ok4 = torch.equal(seg_h[OFF_REQ:OFF_REQ + 4 * REQ_BYTES], eager[0]) and torch.equal(jbuf["tags"][:3], eager[1])
+    ok4 &= torch.equal(served, eager[2]) and int(st[W_SEQ]) == eager[3] == 303 and torch.equal(seg_h[128:192], eager[4])
+    ok4 &= int(jbuf["tags"][1]) == 0 and jbuf["count"].tolist() == [0, 0, 0, 0]
+    check("a graph of [joint send, joint finish]: the same request bytes, doors, tags, served flags and state as eagerly",
+          ok4)
 print(f"BAND JOINT TEST: {'PASS' if not fails else 'FAIL ' + str(fails)}", flush=True)
 sys.exit(1 if fails else 0)
