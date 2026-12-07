@@ -118,6 +118,7 @@ for variant in VARIANTS:
             ref, ref_served = [], torch.zeros(nt, 16, dtype=torch.int32, device=dev)
             stats0 = torch.zeros(3, dtype=torch.int32, device=dev)
             r0 = 0
+            fz.qsend_v = 0                                # the reference is today's send (band_qsend) for every variant
             for ids, w, x in blocks:
                 T = ids.shape[0]
                 fz.qsend(ids, w, row_map, band_map, x, stats0, layer=21, cap=12, served=ref_served[r0:r0 + T])
@@ -125,6 +126,7 @@ for variant in VARIANTS:
                 tag = int(st[W_TAG])
                 ref.append(slot_bytes(tag >> 16, T) if tag else None)
                 r0 += T
+            fz.qsend_v = variant
             # J: one launch
             st.zero_()
             st[W_SEQ] = seq0

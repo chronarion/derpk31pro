@@ -457,9 +457,10 @@ try:
               worst8 < 2e-6, f"({n8} calls, rstd rel err {worst8:.1e})")
 
     # 9. J (K31_BAND_J; a build with the joint kernels): a decode batch's B = 2 / 4 calls of one layer in one joint send
-    # and one joint finish against the same calls through today's level 2 (fused sends one after the other with tag
-    # copies, then fused finishes one after the other), on the live service: out (with msum) and the RMSNorm statistics
-    # bit for bit, stats and served flags, statuses per call (an empty call in some batches) and the state's counters.
+    # (K31_BAND_QSEND's variant) and one joint finish against the same calls through today's level 2 (band_qsend sends
+    # one after the other with tag copies, then fused finishes one after the other), on the live service: out (with
+    # msum) and the RMSNorm statistics bit for bit, stats and served flags, statuses per call (an empty call in some
+    # batches) and the state's counters.
     # Then B = 4 batches at the serving bound (60 us; J: + 55 us per earlier call from its publish): timeouts counted
     # for both paths (information: the RTX's service time decides them)
     if fz.has_joint:
@@ -492,9 +493,11 @@ try:
             out1, rs1 = base.clone(), torch.full((nt,), float("nan"), device=dev)
             sv1, st1 = torch.zeros(nt, 16, dtype=torch.int32, device=dev), torch.zeros(3, dtype=torch.int32, device=dev)
             tags1 = torch.zeros(4, dtype=torch.int64, device=dev)
+            qv, fz.qsend_v = fz.qsend_v, 0                  # the reference: today's send (band_qsend), any variant
             for k, (a, b) in enumerate(spans):
                 fz.qsend(ids_l[k], w_l[k], row_d, bmap, x[a:b], st1, L, served=sv1[a:b])
                 tags1[k:k + 1].copy_(gb.st[1:2])
+            fz.qsend_v = qv
             stat1 = []
             for k, (a, b) in enumerate(spans):
                 gb.st[1:2].copy_(tags1[k:k + 1])
