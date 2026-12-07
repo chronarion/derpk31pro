@@ -1410,6 +1410,18 @@ void launch_rows_mt(const half* xp, const uint4* wp, const float* sp, __nv_bfloa
     cfg.attrs = at; cfg.numAttrs = i8_pdl ? 2 : 1;
     // three blocks per SM (<= 80 registers) where that needs no spills (ptxas -v), else two (<= 128 registers)
     constexpr int MINB = (PD * SPW <= 8 && (MT == 1 || (MT == 2 && SPW < 4))) ? 3 : 2;
+#ifdef K31_I8_W1
+    // W option 1 (Fable round 16, 2.2; test builds only, -DK31_I8_W1): a two-tile launch of SPW 4 whose grid exceeds
+    // two blocks per SM takes the three-blocks-per-SM instantiation (registers capped, spills allowed): one wave
+    // instead of two; the same K slices, cluster size and sums, so the same bits
+    if constexpr (MT == 2 && SPW == 4 && PD * SPW <= 8) {
+        if ((int) cfg.gridDim.x > 2 * sms) {
+            auto k3 = dense_i8_clm_kernel<SPW, PD, MT, 3>;
+            cuda_check(cudaLaunchKernelEx(&cfg, k3, wp, sp, xp, yp, M, N, K, lead_pl, acc));
+            return;
+        }
+    }
+#endif
     auto kernel = dense_i8_clm_kernel<SPW, PD, MT, MINB>;
     cuda_check(cudaLaunchKernelEx(&cfg, kernel, wp, sp, xp, yp, M, N, K, lead_pl, acc));
 }
