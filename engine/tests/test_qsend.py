@@ -12,6 +12,11 @@ the mailbox is a fresh /dev/shm file nobody serves; nothing waits for results).
   3. Steps (QSEND_STAMPS: the same source built with -DK31_QSEND_STAMPS). 200 eager sends per variant (T = 5); the
      GB300 timer's medians after each send's start: plan done, rows quantized (variants 1 / 2), stores issued,
      stores visible, tag published (QSEND stamps lines).
+  4. S1 (1.6, variant 3: the plan before the send's wait; a library that exports rtxband_fused_s1): the send's PDL
+     predecessor lets it start at once and writes its ids, weights and rows only after a delay (the library's test
+     writer), so the plan is made from the old inputs first; eagerly and in a CUDA graph: the slot, door, state,
+     stats and served flags equal 1.4's send of the new inputs, and the re-check made the plan again (replans > 0).
+Variants checked: 0, 1, 2 and, with S1 in the library, 3 (QSEND_VARIANTS overrides, e.g. "0 3").
 Env: QSEND_LIB (default /engine/band/librtxband_fused_v4q.so), QSEND_REF (default /engine/band/librtxband_fused_v4.so),
 QSEND_STAMPS (default /work/t15/librtxband_fused_stamps.so; empty: skip 3), GBLIB (default /engine/band). Exit code 0 =
 every byte check passed (times and stamps are reported, not judged).
@@ -173,6 +178,75 @@ def stamps(lib_path, gb, dev, c, n=200):
     return out
 
 
+def race(new, ref, gb, dev, g, T, graph=False, trials=6, delay_ns=40000):
+    """S1 with a PDL predecessor that writes the send's inputs after letting it start: (bad trials, replans)."""
+    lib = new.lib
+    lib.rtxband_fused_test_writer.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_ulonglong, ctypes.c_ulonglong,
+                                              ctypes.c_void_p]
+    lib.rtxband_fused_s1_replans.restype = ctypes.c_uint
+    off_w, off_x = 4 * T * 16, ((8 * T * 16 + 127) // 128) * 128
+    nbytes = off_x + 2 * T * H
+
+    def pack(c):
+        ids, w, row_map, band_map, x = c
+        b = torch.zeros(nbytes, dtype=torch.uint8)
+        b[:off_w].view(torch.int32).copy_(ids.reshape(-1))
+        b[off_w:2 * off_w].view(torch.float32).copy_(w.reshape(-1))
+        b[off_x:].view(torch.bfloat16).copy_(x.reshape(-1))
+        return b.to(dev)
+    bad, n = 0, 0
+    lib.rtxband_fused_s1_replans()
+    for k in range(trials):
+        old, cur = case(g, T, n_band=8), case(g, T, n_band=8 + k)
+        row_map, band_map = cur[2].to(dev), cur[3].to(dev)
+        want = send(ref, 0, gb, dev, (cur[0], cur[1], cur[2], cur[3], cur[4]))
+        live, staged, stale = pack(old), pack(cur), pack(old)
+        ids = live[:off_w].view(torch.int32).view(T, 16)
+        w = live[off_w:2 * off_w].view(torch.float32).view(T, 16)
+        x = live[off_x:].view(torch.bfloat16).view(T, H)
+        stats = torch.zeros(3, dtype=torch.int32, device=dev)
+        served = torch.full((T * 16,), 7, dtype=torch.int32, device=dev)
+        new.set_prior(None)
+        new.qsend_v = 3
+
+        def step():
+            live.copy_(stale)
+            lib.rtxband_fused_test_writer(live.data_ptr(), staged.data_ptr(), nbytes, delay_ns,
+                                          ctypes.c_void_p(torch.cuda.current_stream().cuda_stream))
+            new.qsend(ids, w, row_map, band_map, x, stats, layer=37, served=served)
+        gb.st.zero_()
+        gb.st[0] = 1000
+        gb.u8[OFF_REQ:OFF_REQ + NSLOT * REQ_BYTES] = 0
+        gb.u8[OFF_DOOR:OFF_DOOR + 64] = 0
+        torch.cuda.synchronize()
+        if graph:
+            s_ = torch.cuda.Stream()
+            s_.wait_stream(torch.cuda.current_stream())
+            gr = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(gr, stream=s_):
+                step()
+            torch.cuda.synchronize()
+            gb.st.zero_()
+            gb.st[0] = 1000
+            gb.u8[OFF_REQ:OFF_REQ + NSLOT * REQ_BYTES] = 0
+            gb.u8[OFF_DOOR:OFF_DOOR + 64] = 0
+            stats.zero_()
+            served.fill_(7)
+            torch.cuda.synchronize()
+            gr.replay()
+        else:
+            step()
+        torch.cuda.synchronize()
+        slot, door, st = snapshot(gb, T)
+        got = (slot, door, st, stats.cpu().tolist(), served.cpu().tolist())
+        n += 1
+        if got != want:
+            bad += 1
+            print(f"  race T={T} trial {k}{' graph' if graph else ''}: differs in "
+                  f"{[nm for nm, a, b in zip(('slot', 'door', 'state', 'stats', 'served'), want, got) if a != b]}")
+    return bad, n, int(lib.rtxband_fused_s1_replans())
+
+
 def main():
     dev = torch.device("cuda")
     torch.zeros(1, device=dev)
@@ -198,7 +272,10 @@ def main():
                 ids, w, row_map, band_map, x = c
                 band_map[:] = -1                       # nothing on the band: the send sends nothing
             want[name] = send(ref, 0, gb, dev, c, cap, prior)
-        for v in (0, 1, 2):                            # variant by variant: a fault in one leaves the earlier complete
+        variants = [int(v) for v in os.environ.get("QSEND_VARIANTS", "").split()] or \
+            ([0, 1, 2, 3] if hasattr(new.lib, "rtxband_fused_s1") else [0, 1, 2])
+        print(f"QSEND variants {variants}", flush=True)
+        for v in variants:                             # variant by variant: a fault in one leaves the earlier complete
             for name, c, cap, prior in cases:
                 got = send(new, v, gb, dev, c, cap, prior)
                 w0 = want[name]
@@ -209,13 +286,20 @@ def main():
                 check(f"bytes {name} v{v}", not diff, detail)
         T5 = case(g, 5, n_band=12)
         t_ref = timed(ref, 0, gb, dev, T5)
-        times = {v: timed(new, v, gb, dev, T5) for v in (0, 1, 2)}
-        print(f"QSEND time T=5 (us per send, graphs of 32, PDL): 1.4 lib {t_ref:.2f} | v0 {times[0]:.2f} | "
-              f"v1 {times[1]:.2f} | v2 {times[2]:.2f}", flush=True)
+        times = {v: timed(new, v, gb, dev, T5) for v in variants}
+        print(f"QSEND time T=5 (us per send, graphs of 32, PDL): 1.4 lib {t_ref:.2f} | " +
+              " | ".join(f"v{v} {times[v]:.2f}" for v in variants), flush=True)
         for T in (1, 8):
             cT = case(g, T, n_band=12)
-            print(f"QSEND time T={T}: v0 {timed(new, 0, gb, dev, cT):.2f} | v1 {timed(new, 1, gb, dev, cT):.2f} | "
-                  f"v2 {timed(new, 2, gb, dev, cT):.2f}", flush=True)
+            print(f"QSEND time T={T}: " + " | ".join(f"v{v} {timed(new, v, gb, dev, cT):.2f}" for v in variants),
+                  flush=True)
+        if 3 in variants:
+            for T in (1, 5, 8):
+                for graph in (False, True):
+                    bad, n, rp = race(new, ref, gb, dev, g, T, graph=graph)
+                    check(f"S1 race T={T}{' (graph)' if graph else ''}: a PDL predecessor writes the inputs after the "
+                          f"send started; the bytes are 1.4's for the new inputs", bad == 0 and rp > 0,
+                          f"({n} trials, {bad} differ, {rp} plans made again after the wait)")
         if STAMPS and os.path.exists(STAMPS):
             stamps(STAMPS, gb, dev, T5)
         else:

@@ -389,10 +389,17 @@ class Fused:
         # K31_BAND_QSEND (1.5): the send's variant (rtxband_fused_qsend_v; 0 = band_qsend as before): 1 = the rows
         # quantized into shared memory, then 16-byte stores into the request slot; 2 = one bulk copy per row. The same
         # bytes in the same places (tests/test_qsend.py)
+        # 3 (1.6, S1 of Fable round 16): the plan before the send's griddepcontrol.wait, checked after it, beside the
+        # rows' quantization into shared memory (librtxband_fused_j.so and later; the joint send too)
         self.qsend_v = int(os.environ.get("K31_BAND_QSEND", "0") or 0)
+        self.has_s1 = hasattr(self.lib, "rtxband_fused_s1")
         if self.qsend_v:
             if not hasattr(self.lib, "rtxband_fused_qsend_v"):
                 raise RuntimeError(f"K31_BAND_QSEND={self.qsend_v}: {lib} has no send variants (rebuild it)")
+            if self.qsend_v == 3 and not self.has_s1:
+                raise RuntimeError(f"K31_BAND_QSEND=3 (S1): {lib} has no S1 send (librtxband_fused_j.so)")
+            if not 0 <= self.qsend_v <= 3:
+                raise ValueError(f"K31_BAND_QSEND={self.qsend_v}: 0 .. 3")
             self.lib.rtxband_fused_qsend_v.argtypes = [ctypes.POINTER(_Fused), ctypes.c_void_p, ctypes.c_int]
         self.gb = gb
         self.has_prior = hasattr(self.lib, "rtxband_fused_prior")     # B1: builds that read prior / prior_on

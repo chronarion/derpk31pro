@@ -13,6 +13,9 @@ send and finish (band_qsend / band_finish_bf16, one call at a time), on a fake m
   3. Deadlines: a missing result waits today's bound, call 1 of a batch whose call 0 went out also the allowance for
      call 0 (from its publish time), not when call 0 was empty, and not when the finish starts long after the publish.
   4. One graph of [joint send, joint finish] replayed: the same request bytes, tags and state as eagerly.
+  With S1 in the library (rtxband_fused_s1): section 1 also for variant 3 (band_qsend_joint_s1), and 1b: S1's joint
+  send after a PDL predecessor that writes every call's inputs only after letting the send start (the plans are made
+  from the old inputs first and again after the wait): today's bytes for the new inputs, eagerly and in a graph.
   python3 tests/test_band_joint.py   (GB300 alone; K31_BAND_FUSED_LIB = the joint build, default
   /engine/band/librtxband_fused_j.so)
 Exit 0 and "BAND JOINT TEST: PASS".
@@ -92,7 +95,8 @@ def door(seq):
 bad_send, n_send = [], 0
 CASES = (([5], [], False), ([5, 5], [], True), ([5, 5], [1], False), ([5, 5, 5], [0], True), ([5, 5, 5, 5], [], False),
          ([5, 5, 5, 5], [2], True), ([3, 7], [], False), ([5, 5, 5, 5], [0, 1, 2, 3], False), ([8, 1, 4], [], True))
-for variant in (0, 1, 2):
+VARIANTS = (0, 1, 2, 3) if fz.has_s1 else (0, 1, 2)          # 3: S1's joint send (band_qsend_joint_s1)
+for variant in VARIANTS:
     fz.qsend_v = variant
     for rep in range(3):
         for sizes, empties, prior in CASES:
@@ -157,10 +161,121 @@ for variant in (0, 1, 2):
             if why:
                 bad_send.append((variant, sizes, empties, prior, why[:3]))
 check("joint send = today's send per call: work list and rows in slot seq0 + 1 + j, tags and doors, empty calls "
-      "publish nothing, doors in seq order, served flags by row, stats, the state's seq / tag / t_pub, tickets cleared "
-      "(variants 0 / 1 / 2, B 1-4, prior on / off)", not bad_send, f"({n_send} batches; differ: {bad_send[:3]})")
+      f"publish nothing, doors in seq order, served flags by row, stats, the state's seq / tag / t_pub, tickets cleared "
+      f"(variants {' / '.join(map(str, VARIANTS))}, B 1-4, prior on / off)", not bad_send,
+      f"({n_send} batches; differ: {bad_send[:3]})")
 fz.set_prior(None)
 fz.qsend_v = 0
+
+
+# ------------------------------------------------------------------------------------- 1b. S1's joint send under PDL
+def joint_race(sizes, graph, delay_ns=40000):
+    """S1's joint send whose PDL predecessor writes every call's ids, weights and rows after letting it start:
+    (differences, replans). The reference: today's sends of the new inputs, one call at a time."""
+    lib = fz.lib
+    lib.rtxband_fused_test_writer.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_ulonglong, ctypes.c_ulonglong,
+                                              ctypes.c_void_p]
+    lib.rtxband_fused_s1_replans.restype = ctypes.c_uint
+    offs, o = [], 0
+    for T in sizes:                                   # per call: ids, weights, rows (128-byte aligned pieces)
+        a = o
+        b = a + ((4 * T * 16 + 127) // 128) * 128
+        c_ = b + ((4 * T * 16 + 127) // 128) * 128
+        o = c_ + ((2 * T * H + 127) // 128) * 128
+        offs.append((a, b, c_))
+    nbytes = o
+
+    def pack(calls):
+        buf = torch.zeros(nbytes, dtype=torch.uint8, device=dev)
+        for (a, b, c_), (ids, w, x) in zip(offs, calls):
+            T = ids.shape[0]
+            buf[a:a + 4 * T * 16].view(torch.int32).copy_(ids.reshape(-1))
+            buf[b:b + 4 * T * 16].view(torch.float32).copy_(w.reshape(-1))
+            buf[c_:c_ + 2 * T * H].view(torch.bfloat16).copy_(x.reshape(-1))
+        return buf
+    mk = lambda: [(*picks(T), (torch.randn(T, H, generator=g) * 2).to(torch.bfloat16).to(dev)) for T in sizes]
+    old, cur = mk(), mk()
+    nt, B = sum(sizes), len(sizes)
+    seq0 = 7000 + 11 * nt
+    st.zero_()
+    st[W_SEQ] = seq0
+    reset_seg()
+    ref, ref_served, r0 = [], torch.zeros(nt, 16, dtype=torch.int32, device=dev), 0
+    stats0 = torch.zeros(3, dtype=torch.int32, device=dev)
+    fz.qsend_v = 0
+    for ids, w, x in cur:
+        T = ids.shape[0]
+        fz.qsend(ids, w, row_map, band_map, x, stats0, layer=21, cap=12, served=ref_served[r0:r0 + T])
+        torch.cuda.synchronize()
+        tag = int(st[W_TAG])
+        ref.append(slot_bytes(tag >> 16, T) if tag else None)
+        r0 += T
+    live, staged, stale = pack(old), pack(cur), pack(old)
+    views, r0 = [], 0
+    served = torch.full((nt, 16), -1, dtype=torch.int32, device=dev)
+    for (a, b, c_), T in zip(offs, sizes):
+        views.append((live[a:a + 4 * T * 16].view(torch.int32).view(T, 16),
+                      live[b:b + 4 * T * 16].view(torch.float32).view(T, 16),
+                      live[c_:c_ + 2 * T * H].view(torch.bfloat16).view(T, H), served[r0:r0 + T]))
+        r0 += T
+    stats1 = torch.zeros(3, dtype=torch.int32, device=dev)
+    fz.qsend_v = 3
+
+    def step():
+        live.copy_(stale)
+        lib.rtxband_fused_test_writer(live.data_ptr(), staged.data_ptr(), nbytes, delay_ns,
+                                      ctypes.c_void_p(torch.cuda.current_stream().cuda_stream))
+        fz.qsend_joint(views, row_map, band_map, stats1, 21, jbuf, cap=12)
+
+    def fresh():
+        st.zero_()
+        st[W_SEQ] = seq0
+        reset_seg()
+        stats1.zero_()
+        served.fill_(-1)
+        torch.cuda.synchronize()
+    lib.rtxband_fused_s1_replans()
+    fresh()
+    if graph:
+        s_ = torch.cuda.Stream()
+        s_.wait_stream(torch.cuda.current_stream())
+        gr = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(gr, stream=s_):
+            step()
+        fresh()
+        gr.replay()
+    else:
+        step()
+    torch.cuda.synchronize()
+    fz.qsend_v = 0
+    why = []
+    if not torch.equal(served, ref_served) or not torch.equal(stats0, stats1):
+        why.append("served / stats")
+    tags = jbuf["tags"].tolist()
+    for k, T in enumerate(sizes):
+        seq = seq0 + 1 + k
+        if ref[k] is None:
+            if tags[k] != 0:
+                why.append(f"call {k}: tag {tags[k]} for an empty call")
+        elif tags[k] != make_tag(seq, 21, T) or slot_bytes(seq, T)[0].ne(ref[k][0]).any() or \
+                slot_bytes(seq, T)[1].ne(ref[k][1]).any():
+            why.append(f"call {k}: tag or request bytes")
+    if int(st[W_SEQ]) != seq0 + B or jbuf["count"].tolist() != [0, 0, 0, 0]:
+        why.append("state / tickets")
+    return why, int(lib.rtxband_fused_s1_replans())
+
+
+if fz.has_s1:
+    bad_r, rp_all = [], 0
+    for sizes in ((5,), (5, 5), (5, 5, 5, 5), (3, 8, 1)):
+        for graph in (False, True):
+            why, rp = joint_race(sizes, graph)
+            rp_all += rp
+            if why or rp == 0:
+                bad_r.append((sizes, graph, why[:2], rp))
+    check("S1's joint send under PDL: the predecessor writes every call's inputs after the send started; each call's "
+          "request bytes, tag, served flags and stats are today's for the new inputs, and the re-check made the plans "
+          "again (eager and in a graph, B 1-4)", not bad_r, f"({rp_all} plans made again; differ: {bad_r[:3]})")
 
 # ---------------------------------------------------------------------------------------------------- 2. finishes
 bad_fin, n_fin = [], 0

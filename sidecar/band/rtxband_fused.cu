@@ -881,6 +881,245 @@ __global__ void __launch_bounds__(THREADS) band_finish_joint(const JointArgs ja)
   }
 }
 
+// ---- 1.6, S1 (Fable round 16, 2.3; K31_BAND_QSEND=3): the send's plan before its wait, beside the quantization ----
+// The plan reads only the router's ids and weights and the two maps; the rows need the latent down's output. So the
+// first NPMAX threads plan before their griddepcontrol.wait (ids and weights through L2, ld.global.cg, so that the
+// re-read below cannot come from this SM's L1), then wait, re-read the ids and weights and compare: all equal, the plan
+// stands; otherwise they plan again from the re-read values (a block-wide decision; g_s1_replans counts them). Their
+// barriers are named (bar 1, NPMAX threads). The other threads wait first and quantize the rows into shared memory in
+// variant 1's layout meanwhile. Served flags and stats are written after the wait; then the header and the rows go out
+// together (16-byte stores), the fence and the tag, as variant 1. The same plan, bytes and tag as band_qsend
+// (tests/test_qsend.py, also with a PDL predecessor that writes the inputs after letting the send start).
+__device__ unsigned int g_s1_replans;
+
+__device__ __forceinline__ void s1_bar() { asm volatile("bar.sync 1, 128;" ::: "memory"); }
+__device__ __forceinline__ int s1_bar_or(int v) {
+  int r;
+  asm volatile("{\n\t.reg .pred p, q;\n\tsetp.ne.s32 p, %1, 0;\n\tbar.red.or.pred q, 1, 128, p;\n\tselp.s32 %0, 1, 0, q;\n}"
+               : "=r"(r) : "r"(v) : "memory");
+  return r;
+}
+static_assert(NPMAX == 128, "S1's named barrier counts NPMAX threads");
+
+struct S1Plan {
+  int e[NPMAX], b[NPMAX], f[NPMAX], p[NPMAX];
+  float w[NPMAX], sc[NPMAX], k[NPMAX];
+  int kp[NPMAX];
+  float pr[MT];
+  int n_first;
+};
+
+// band_qsend_t's plan steps (and B1's prior_places) on the CTA's first NPMAX threads, named barriers
+__device__ __forceinline__ void s1_plan(const FusedArgs& a, int NP, S1Plan& P) {
+  const int tid = threadIdx.x;
+  {
+    int e = -1, b = -1;
+    float w = 0.f;
+    if (tid < NP) {
+      e = __ldcg(a.ids + tid);
+      w = __ldcg(a.w + tid);
+      if (e >= 0 && e < 896 && a.row_map[e] < 0) b = a.band_map[e];
+    }
+    P.e[tid] = e; P.w[tid] = w; P.b[tid] = b >= 0 ? b : -1;
+  }
+  s1_bar();
+  {
+    int first = 0;
+    float sc = -INFINITY;
+    if (P.b[tid] >= 0) {
+      first = 1;
+      const int e = P.e[tid];
+      for (int j = 0; j < NP; j++)
+        if (P.b[j] >= 0 && P.e[j] == e) {
+          if (j < tid) first = 0;
+          sc = fmaxf(sc, P.w[j]);
+        }
+    }
+    P.f[tid] = first; P.sc[tid] = sc;
+  }
+  s1_bar();
+  {
+    int pos = -1;
+    if (P.b[tid] >= 0) {
+      pos = 0;
+      const float sc = P.sc[tid];
+      const int e = P.e[tid];
+      for (int j = 0; j < NP; j++)
+        if (P.f[j] && (P.sc[j] > sc || (P.sc[j] == sc && P.e[j] < e))) pos++;
+    }
+    P.p[tid] = pos;
+  }
+  if (tid == 0) {
+    int n = 0;
+    for (int j = 0; j < NP; j++) n += P.f[j];
+    P.n_first = n;
+  }
+  s1_bar();
+  if (a.prior_on) {                    // prior_places with the named barrier
+    const int cap = (a.flags >> 16) & 0xFF;
+    const int ne = (cap > 0 && cap < NE) ? cap : NE;
+    if (tid == 0) {
+#pragma unroll
+      for (int r = 0; r < MT; r++) P.pr[r] = a.prior[r];
+    }
+    s1_bar();
+    P.k[tid] = bandprior::key(tid, NP, P.e, P.b, P.w, P.pr);
+    s1_bar();
+    P.kp[tid] = bandprior::kept(tid, NP, P.e, P.b, P.f, P.k, ne);
+    s1_bar();
+    if (P.b[tid] >= 0) P.p[tid] = bandprior::place(tid, NP, P.e, P.f, P.kp, P.sc, NPMAX);
+    s1_bar();
+  }
+}
+
+// The call's plan and rows: plan threads plan, wait, check (and plan again on a change), write served / stats and the
+// header (call_s); the others wait and quantize into rows_s. Ends with a CTA barrier after which every thread has passed
+// its griddepcontrol.wait. Returns the call's experts (n_exp, 0: nothing to send).
+__device__ __forceinline__ int s1_core(const FusedArgs& a, uint8_t* rows_s, int* call_s) {
+  __shared__ S1Plan P;
+  __shared__ int n_exp_s;
+  const int tid = threadIdx.x, T = min(max(a.T, 1), MT), NP = T * 16;
+  if (tid < NPMAX) {
+    s1_plan(a, NP, P);                 // before the wait: the inputs as this SM sees them now
+    pdl_enter();
+    int changed = 0;
+    if (tid < NP)
+      changed = __ldcg(a.ids + tid) != P.e[tid] || __float_as_int(__ldcg(a.w + tid)) != __float_as_int(P.w[tid]);
+    if (s1_bar_or(changed)) {          // the predecessor wrote them after this plan read them: plan again
+      if (tid == 0) atomicAdd(&g_s1_replans, 1u);
+      s1_plan(a, NP, P);
+    }
+    const int cap = (a.flags >> 16) & 0xFF;
+    const int ne = (cap > 0 && cap < NE) ? cap : NE;
+    const int n_exp = min(P.n_first, ne);
+    if (a.served != nullptr && tid < NP) a.served[tid] = (P.b[tid] >= 0 && P.p[tid] < ne) ? 1 : 0;
+    if (tid == 0 && a.stats != nullptr) {
+      int served = 0, past = 0, all = 0;
+      for (int j = 0; j < NP; j++) {
+        all += P.e[j] >= 0;
+        if (P.b[j] >= 0) { if (P.p[j] < ne) served++; else past++; }
+      }
+      atomicAdd(a.stats + 0, served); atomicAdd(a.stats + 1, past); atomicAdd(a.stats + 2, all);
+    }
+    call_s[tid] = 0;
+    if (tid + NPMAX < CALL_INTS) call_s[tid + NPMAX] = 0;
+    s1_bar();
+    if (tid == 0) {
+      n_exp_s = n_exp;
+      call_s[0] = n_exp; call_s[1] = T; call_s[2] = a.flags & 0xFFFF; call_s[3] = a.sf_min;
+      call_s[4] = __float_as_int(a.alpha); call_s[5] = __float_as_int(a.beta);
+    }
+    if (tid < NP && P.b[tid] >= 0 && P.p[tid] < ne) {   // unused slots stay 0: the service checks all 16
+      const int p = P.p[tid];
+      if (P.f[tid]) call_s[8 + p] = P.b[tid];
+      call_s[8 + NE + p * MT + tid / 16] = __float_as_int(P.w[tid]);
+    }
+  } else {
+    pdl_enter();
+    for (int blk = tid - NPMAX; blk < T * (H / 32); blk += THREADS - NPMAX) {   // band_qsend_t's quantization
+      const int g = blk / (H / 32), b = blk % (H / 32);
+      const uint4* xp = reinterpret_cast<const uint4*>(a.x + (size_t)g * H + b * 32);
+      float v[32];
+#pragma unroll
+      for (int q = 0; q < 4; q++) {
+        const uint4 u = xp[q];
+        const uint32_t wd[4] = {u.x, u.y, u.z, u.w};
+#pragma unroll
+        for (int r = 0; r < 4; r++) {
+          v[q * 8 + 2 * r] = __uint_as_float(wd[r] << 16);
+          v[q * 8 + 2 * r + 1] = __uint_as_float(wd[r] & 0xFFFF0000u);
+        }
+      }
+      float amax = 0.f;
+#pragma unroll
+      for (int i = 0; i < 32; i++) amax = fmaxf(amax, fabsf(v[i]));
+      const int code = max((int)((__float_as_uint(amax) + 0x1FFFFFu) >> 23) - 8, 0);
+      const float inv = __uint_as_float((uint32_t)(254 - code) << 23);
+      uint8_t* row = rows_s + (size_t)g * ROW_IN;
+      const int k0 = b * 32, base = (k0 / 128) * 128 + ((k0 % 128) / 32) * 8;
+#pragma unroll
+      for (int h = 0; h < 2; h++)
+#pragma unroll
+        for (int c = 0; c < 4; c++) {
+          uint32_t word = 0;
+#pragma unroll
+          for (int j = 0; j < 4; j++)
+            word |= (uint32_t)__nv_cvt_float_to_fp8(v[16 * h + 4 * c + j] * inv, __NV_SATFINITE, __NV_E4M3) << (8 * j);
+          *reinterpret_cast<uint32_t*>(row + base + 32 * c + 4 * h) = word;
+        }
+      row[H + b] = (uint8_t)code;
+    }
+  }
+  __syncthreads();
+  return n_exp_s;
+}
+
+// The header and the rows into request slot rq (16-byte stores by every thread), then the system fence (variant 1)
+__device__ __forceinline__ void s1_out(uint8_t* rq, const uint8_t* rows_s, const int* call_s, int T) {
+  const int tid = threadIdx.x;
+  if (tid < CALL_BYTES / 16)
+    reinterpret_cast<uint4*>(rq + REQ_CALL)[tid] = reinterpret_cast<const uint4*>(call_s)[tid];
+  const int n16 = T * (ROW_IN / 16);
+  const uint4* src = reinterpret_cast<const uint4*>(rows_s);
+  uint4* dst = reinterpret_cast<uint4*>(rq + REQ_ROWS);
+  for (int i = tid; i < n16; i += THREADS) dst[i] = src[i];
+  fence_sys();
+  __syncthreads();
+}
+
+__global__ void __launch_bounds__(THREADS) band_qsend_s1(const FusedArgs a) {
+  __shared__ __align__(128) uint8_t rows_s[MT * ROW_IN];
+  __shared__ __align__(16) int call_s[CALL_INTS];
+  const int T = min(max(a.T, 1), MT);
+  const int n_exp = s1_core(a, rows_s, call_s);
+  if (n_exp == 0) {                    // nothing goes out; the finish sees tag 0 (status empty)
+    if (threadIdx.x == 0) a.st->tag = 0;
+    return;
+  }
+  const unsigned long long seq = a.st->seq + 1;
+  uint8_t* rq = a.seg + OFF_REQ + (seq % NSLOT) * REQ_BYTES;
+  s1_out(rq, rows_s, call_s, T);
+  if (threadIdx.x == 0) {
+    const unsigned long long tag = make_tag(seq, (uint32_t)a.layer, (uint32_t)T);
+    st_release_sys_u64(a.seg + OFF_DOOR + DOOR_REQ + 8 * (seq % NSLOT), tag);
+    a.st->seq = seq; a.st->tag = tag; a.st->t_pub = globaltimer();
+  }
+}
+
+// J + S1: the joint send's CTA j as band_qsend_s1 (its call by the entry ticket, before the wait; seq0 after it)
+__global__ void __launch_bounds__(THREADS) band_qsend_joint_s1(const JointArgs ja) {
+  __shared__ __align__(128) uint8_t rows_s[MT * ROW_IN];
+  __shared__ __align__(16) int call_s[CALL_INTS];
+  __shared__ int jb_s;
+  if (threadIdx.x == 0) jb_s = (int)atomicAdd(ja.jcount + 1, 1u);   // the layer's own words: no predecessor writes them
+  __syncthreads();
+  const int jb = jb_s;
+  const FusedArgs& a = ja.blk[jb];
+  const int T = min(max(a.T, 1), MT);
+  const int n_exp = s1_core(a, rows_s, call_s);
+  const unsigned long long seq0 = ja.blk[0].st->seq;   // after every thread's wait (s1_core's last barrier)
+  __syncthreads();                     // every thread has read it before thread 0's end can move it
+  if (n_exp == 0) {
+    if (threadIdx.x == 0) joint_send_end(ja, jb, seq0, nullptr, 0);
+    return;
+  }
+  const unsigned long long seq = seq0 + 1 + (unsigned long long)jb;
+  uint8_t* rq = a.seg + OFF_REQ + (seq % NSLOT) * REQ_BYTES;
+  s1_out(rq, rows_s, call_s, T);
+  if (threadIdx.x == 0)
+    joint_send_end(ja, jb, seq0, a.seg + OFF_DOOR + DOOR_REQ + 8 * (seq % NSLOT), make_tag(seq, (uint32_t)a.layer, (uint32_t)T));
+}
+
+// Test-only (tests/test_qsend.py, test_band_joint.py): a PDL predecessor that lets its dependents start at once, then
+// waits delay_ns and copies n bytes from src to dst, so a send launched after it plans from what dst held before.
+__global__ void s1_test_writer(uint8_t* dst, const uint8_t* src, unsigned long long n, unsigned long long delay_ns) {
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+  const unsigned long long t0 = globaltimer();
+  while (globaltimer() - t0 < delay_ns) {
+  }
+  for (unsigned long long i = threadIdx.x; i < n; i += blockDim.x) dst[i] = src[i];
+}
+
 int g_pdl = 1;
 
 // One CTA of THREADS, with programmatic stream serialization unless rtxband_fused_pdl(0) turned it off.
@@ -944,7 +1183,26 @@ int rtxband_fused_qsend_v(const RtxBandFused* a, void* stream, int variant) {
   const FusedArgs& f = *reinterpret_cast<const FusedArgs*>(a);
   if (variant == 1) return launch_pdl(band_qsend_v1, f, (cudaStream_t)stream);
   if (variant == 2) return launch_pdl(band_qsend_v2, f, (cudaStream_t)stream);
+  if (variant == 3) return launch_pdl(band_qsend_s1, f, (cudaStream_t)stream);
   return launch_pdl(band_qsend, f, (cudaStream_t)stream);
+}
+
+// 1.6, S1: this build has variant 3 (band_qsend_s1 / band_qsend_joint_s1)
+int rtxband_fused_s1(void) { return 3; }
+
+// S1 tests: the plans made again after the wait (a predecessor changed the ids or weights), read and cleared
+unsigned int rtxband_fused_s1_replans(void) {
+  unsigned int v = 0, z = 0;
+  if (cudaDeviceSynchronize() != cudaSuccess) return 0xFFFFFFFFu;
+  if (cudaMemcpyFromSymbol(&v, g_s1_replans, sizeof(v)) != cudaSuccess) return 0xFFFFFFFFu;
+  cudaMemcpyToSymbol(g_s1_replans, &z, sizeof(z));
+  return v;
+}
+
+// S1 tests: s1_test_writer on one CTA of 512 threads (a plain launch: it is the send's PDL predecessor)
+int rtxband_fused_test_writer(void* dst, const void* src, unsigned long long n, unsigned long long delay_ns, void* stream) {
+  s1_test_writer<<<1, 512, 0, (cudaStream_t)stream>>>((uint8_t*)dst, (const uint8_t*)src, n, delay_ns);
+  return (int)cudaGetLastError();
 }
 
 #ifdef K31_QSEND_STAMPS
@@ -983,6 +1241,7 @@ int rtxband_fused_qsend_joint(const RtxBandJoint* a, void* stream, int variant) 
   const JointArgs& j = *reinterpret_cast<const JointArgs*>(a);
   if (variant == 1) return launch_joint(band_qsend_joint<1>, j, (cudaStream_t)stream);
   if (variant == 2) return launch_joint(band_qsend_joint<2>, j, (cudaStream_t)stream);
+  if (variant == 3) return launch_joint(band_qsend_joint_s1, j, (cudaStream_t)stream);
   return launch_joint(band_qsend_joint<0>, j, (cudaStream_t)stream);
 }
 
