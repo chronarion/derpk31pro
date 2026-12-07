@@ -393,10 +393,12 @@ __global__ void __launch_bounds__(THREADS) band_finish_bf16(const FusedArgs a) {
   if (a.msum != nullptr || a.rstd != nullptr) {
     // v4: out = bf16(out + rows (if added) + msum) with one rounding, and each row's RMS statistic of the result.
     // Element groups of 8: i = tid + j * THREADS; a warp's 32 groups of a turn lie in one row (448 = 14 x 32)
-    __shared__ float rsum[MT];
+    // the RMS statistic's partial sums: one slot per (row, 32-group chunk), written once and added in index order below
+    // (1.6: shared-memory atomics added them in the order the warps arrived, so the statistic's last bits could change
+    // from run to run and between kernels; the joint finish must equal this one bit for bit)
+    __shared__ float rpart[MT][H / 8 / 32];
+    static_assert((H / 8) % 32 == 0, "a warp's 32 groups of a turn lie in one row");
     constexpr int TURNS4 = (MT * (H / 8) + THREADS - 1) / THREADS;
-    if (tid < MT) rsum[tid] = 0.f;
-    __syncthreads();
     const bool added = status == ST_ADDED;
     const int T = min(max(a.T, 1), MT), n8 = T * (H / 8);
     constexpr int PASS = 4;              // turns per pass: 4 x (2 row + 1 out loads, 2 msum loads) fit the registers
@@ -453,12 +455,17 @@ __global__ void __launch_bounds__(THREADS) band_finish_bf16(const FusedArgs a) {
 #pragma unroll
           for (int off = 16; off > 0; off >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, off);
           const int i0 = (tid & ~31) + (base + j) * THREADS;
-          if ((tid & 31) == 0 && i0 < n8) atomicAdd(&rsum[i0 / (H / 8)], ss);
+          if ((tid & 31) == 0 && i0 < n8) rpart[i0 / (H / 8)][(i0 % (H / 8)) / 32] = ss;
         }
       }
     }
     __syncthreads();
-    if (a.rstd != nullptr && tid < T) a.rstd[tid] = rsqrtf(rsum[tid] / (float)H + a.eps);
+    if (a.rstd != nullptr && tid < T) {
+      float sum = 0.f;
+#pragma unroll
+      for (int c = 0; c < H / 8 / 32; c++) sum += rpart[tid][c];
+      a.rstd[tid] = rsqrtf(sum / (float)H + a.eps);
+    }
   } else if (status == ST_ADDED) {     // 8 values per thread and turn: two 16 B loads of float32, one of bfloat16
     // All of a thread's turns (<= MT x 448 / THREADS = 7) load first, then add and store: the result rows sit in host
     // memory (read over C2C), so one round trip instead of one per turn (8.8 us on the chain per call, 11-18 profile)
@@ -529,7 +536,8 @@ struct JointArgs {
   unsigned long long* jtpub;           // [JMAX] GB300 timer when block j's tag was published (0: nothing sent)
   unsigned long long* jstatus;         // [JMAX] the finish's status per block (ST_*), or null
   unsigned int* jcount;                // [3] the send's tickets (joint_send_end): zero between launches
-  unsigned long long per_block_ns;     // the finish's allowance per earlier non-empty block of the batch
+  unsigned long long* jdone;           // [JMAX] the finish's GB300 timer when call j was done (0: not yet; cleared by
+                                       //   the batch's last finishing CTA); jcount[3] / jcount[0]: the finish's tickets
 };
 
 // The send's end for call jb (thread 0): its door after call jb - 1's, then the ticket. The doors go out in seq order:
@@ -726,25 +734,29 @@ __global__ void __launch_bounds__(THREADS) band_qsend_joint(const JointArgs ja) 
                    make_tag(seq, (uint32_t)a.layer, (uint32_t)T));
 }
 
-// Block j: band_finish_bf16 for verify block j's call, its tag from jtags[j]. The deadline: today's bound from the
-// block's own start (timeout_ns) and, besides it, timeout_ns + per_block_ns per earlier non-empty block of the batch
-// from block j's publish time: the RTX serves a batch's calls one after the other (~47-49 us each), so a later block's
-// result needs the earlier ones' service time on top of its own, which today's serial finishes gave it by waiting one
-// after the other. The block gives up only when both have passed, so it never waits less than today's bound.
+// CTA j: band_finish_bf16 for call j of the batch (its tag from jtags[j]), the CTAs taking their calls in the order they
+// started (jcount[3]). The deadline is today's: today the batch's finishes run one after the other, so call j's 60-us
+// window (timeout_ns) opens when call j - 1's finish is done, D[j - 1], and D[j] = max(when call j's wait ended,
+// D[j - 1]) + its own add + the gap to the next finish (<= 4 us in a graph). Here call j gives up only when timeout_ns has
+// passed since its own start AND since D[j - 1]
+// (jdone[j - 1], published by call j - 1's CTA, which takes its predecessor's D into account the same way), so no call
+// gives up earlier than today's finish would, while every call already in is added at once. The last CTA to end clears
+// jdone and the tickets.
 __global__ void __launch_bounds__(THREADS) band_finish_joint(const JointArgs ja) {
-  const int jb = blockIdx.x;
-  const FusedArgs& a = ja.blk[jb];
   pdl_enter();
+  __shared__ int jb_s;
+  if (threadIdx.x == 0) jb_s = (int)atomicAdd(ja.jcount + 3, 1u);
+  __syncthreads();
+  const int jb = jb_s;
+  const FusedArgs& a = ja.blk[jb];
   __shared__ unsigned long long sh[4];
   const int tid = threadIdx.x;
   GbState* st = a.st;
-  const unsigned long long tag = ja.jtags[jb], tpub = ja.jtpub[jb];
+  const unsigned long long tag = ja.jtags[jb];
   uint8_t* res = a.seg + OFF_RES + (tag_seq(tag) % NSLOT) * RES_BYTES;
+  __shared__ unsigned long long tw_s;   // when this call's wait ended (its status decided)
   if (tid == 0) {
-    int k = 0;
-    for (int i = 0; i < jb; i++) k += ja.jtags[i] != 0;
     const unsigned long long t0 = globaltimer();
-    const unsigned long long qbound = a.timeout_ns + (unsigned long long)k * ja.per_block_ns;
     unsigned long long status = ST_TIMEOUT;
     if (tag == 0) {
       status = ST_EMPTY;
@@ -757,19 +769,23 @@ __global__ void __launch_bounds__(THREADS) band_finish_joint(const JointArgs ja)
           status = (rs & RES_ERROR) ? ST_ERROR : (rs & RES_EMPTY) ? ST_EMPTY : ST_ADDED;
           break;
         }
+        const unsigned long long prev = jb == 0 ? t0 : ld_acquire_gpu_u64(ja.jdone + jb - 1);   // 0: not done yet
         const unsigned long long now = globaltimer();
-        if (now - t0 > a.timeout_ns && (tpub == 0 || now < tpub || now - tpub > qbound)) break;
+        if (now - t0 > a.timeout_ns && prev != 0 && now > prev && now - prev > a.timeout_ns) break;
       }
     }
     sh[0] = status;
+    tw_s = globaltimer();
   }
   __syncthreads();
   const unsigned long long status = sh[0];
   if (a.msum != nullptr || a.rstd != nullptr) {
-    __shared__ float rsum[MT];
+    // the RMS statistic's partial sums: one slot per (row, 32-group chunk), written once and added in index order below
+    // (1.6: shared-memory atomics added them in the order the warps arrived, so the statistic's last bits could change
+    // from run to run and between kernels; the joint finish must equal this one bit for bit)
+    __shared__ float rpart[MT][H / 8 / 32];
+    static_assert((H / 8) % 32 == 0, "a warp's 32 groups of a turn lie in one row");
     constexpr int TURNS4 = (MT * (H / 8) + THREADS - 1) / THREADS;
-    if (tid < MT) rsum[tid] = 0.f;
-    __syncthreads();
     const bool added = status == ST_ADDED;
     const int T = min(max(a.T, 1), MT), n8 = T * (H / 8);
     constexpr int PASS = 4;
@@ -826,12 +842,17 @@ __global__ void __launch_bounds__(THREADS) band_finish_joint(const JointArgs ja)
 #pragma unroll
           for (int off = 16; off > 0; off >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, off);
           const int i0 = (tid & ~31) + (base + j) * THREADS;
-          if ((tid & 31) == 0 && i0 < n8) atomicAdd(&rsum[i0 / (H / 8)], ss);
+          if ((tid & 31) == 0 && i0 < n8) rpart[i0 / (H / 8)][(i0 % (H / 8)) / 32] = ss;
         }
       }
     }
     __syncthreads();
-    if (a.rstd != nullptr && tid < T) a.rstd[tid] = rsqrtf(rsum[tid] / (float)H + a.eps);
+    if (a.rstd != nullptr && tid < T) {
+      float sum = 0.f;
+#pragma unroll
+      for (int c = 0; c < H / 8 / 32; c++) sum += rpart[tid][c];
+      a.rstd[tid] = rsqrtf(sum / (float)H + a.eps);
+    }
   } else if (status == ST_ADDED) {
     constexpr int TURNS = (MT * (H / 8) + THREADS - 1) / THREADS;
     const int n8 = (int)tag_rows(tag) * (H / 8);
@@ -866,6 +887,15 @@ __global__ void __launch_bounds__(THREADS) band_finish_joint(const JointArgs ja)
   }
   __syncthreads();
   if (tid == 0) {                      // the state block by atomics: the batch's blocks end in any order
+    // D[jb] = max(this wait's end, D[jb - 1]) + this call's add + kChainGapNs (today's tag copy and launch between two
+    // finishes), published once D[jb - 1] is (call jb + 1 waits on it)
+    constexpr unsigned long long kChainGapNs = 4000;
+    const unsigned long long tw = tw_s, add = globaltimer() - tw + kChainGapNs;
+    unsigned long long dprev = 0;
+    if (jb > 0)
+      while ((dprev = ld_acquire_gpu_u64(ja.jdone + jb - 1)) == 0) {
+      }
+    st_release_gpu_u64(ja.jdone + jb, max(tw, dprev) + add);
     if (ja.jstatus != nullptr) ja.jstatus[jb] = status;
     atomicExch(&st->status, status);
     const unsigned long long idx = atomicAdd(&st->idx, 1ULL);
@@ -877,6 +907,12 @@ __global__ void __launch_bounds__(THREADS) band_finish_joint(const JointArgs ja)
       atomicAdd(&st->n_timeout, 1ULL);
       if (atomicExch(&st->late_tag, tag) != 0) atomicAdd(&st->n_lost, 1ULL);
       atomicExch(&st->late_idx, idx);
+    }
+    __threadfence();
+    if (atomicAdd(ja.jcount, 1u) == (unsigned)(ja.nb - 1)) {   // the last CTA to end: no CTA reads these any more
+      for (int j = 0; j < ja.nb; j++) ja.jdone[j] = 0ULL;
+      ja.jcount[3] = 0u;
+      ja.jcount[0] = 0u;
     }
   }
 }
@@ -1230,7 +1266,7 @@ struct RtxBandJoint {
   RtxBandFused blk[JMAX];
   int nb, pad0;
   void* jtags; void* jtpub; void* jstatus; void* jcount;
-  unsigned long long per_block_ns;
+  void* jdone;
 };
 static_assert(sizeof(RtxBandJoint) == sizeof(JointArgs), "joint argument block");
 static_assert(sizeof(JointArgs) == 4 * 168 + 48, "joint argument block: k31_engine/band.py _Joint has the same bytes");

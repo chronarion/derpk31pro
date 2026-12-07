@@ -7,11 +7,13 @@ send and finish (band_qsend / band_finish_bf16, one call at a time), on a fake m
      in seq order (publish times), the served flags (by row) and the stats equal today's, the state's seq ends at
      seq0 + B, its tag at the last call's and the tickets at 0.
   2. Finishes on fake results (rows, status added / error / empty flag, a missing result = timeout, the service down),
-     with msum + rstd (v4), rstd alone and neither: out and the RMSNorm statistic bit for bit against today's finish
-     of each block in turn (its tag in the state), the statuses per block and the state's counters (added, timeouts,
-     errors, empty, down, lost, idx) equal.
-  3. Deadlines: a missing result waits today's bound, call 1 of a batch whose call 0 went out also the allowance for
-     call 0 (from its publish time), not when call 0 was empty, and not when the finish starts long after the publish.
+     with msum + rstd (v4), rstd alone and neither: out and the RMSNorm statistic bit for bit against the library's
+     band_finish_bf16 of each block in turn (its tag in the state; both add the statistic's partial sums in a fixed
+     order since 1.6), the statuses per block and the state's counters (added, timeouts, errors, empty, down, lost, idx)
+     equal.
+  3. Deadlines as today's finishes one after the other: call j's 60-us window opens when call j - 1 is done, so with
+     every result missing call j gives up ~60 (j + 1) us after the finish started and an empty call takes no window
+     (GPU time: the host queues everything behind a GPU sleep first).
   4. One graph of [joint send, joint finish] replayed: the same request bytes, tags and state as eagerly.
   With S1 in the library (rtxband_fused_s1): section 1 also for variant 3 (band_qsend_joint_s1), and 1b: S1's joint
   send after a PDL predecessor that writes every call's inputs only after letting the send start (the plans are made
@@ -353,38 +355,45 @@ if BJ_S1 != "only":                                   # sections 2-4: J's finish
 
 
     # ---------------------------------------------------------------------------------------------------- 3. deadlines
-    def timed_batch(empty0: bool, delay_cycles: int = 0) -> tuple:
-        """A two-call batch whose results never come: (statuses, the finish's span in us)."""
+    # Today's finishes run one after the other: call j's 60-us window opens when call j - 1's finish is done. The joint
+    # finish keeps that (no call gives up earlier than today's would): with every result missing, call j gives up about
+    # 60 (j + 1) us after the finish started; an empty call takes no window. The GPU sleeps first, so the host has
+    # queued the send, the finish and the events before the GPU reaches them: the spans are GPU time, not launch gaps.
+    def timed_batch(kinds) -> tuple:
+        """A batch of calls ("miss": sent, its result never comes; "empty": no band pick): (statuses, the finish's span
+        in us from the event right before it)."""
         reset_seg()
         st.zero_()
         st[W_SEQ] = 100
         b = []
-        for k in range(2):
-            ids, w = picks(5, empty0 and k == 0)
+        for kd in kinds:
+            ids, w = picks(5, kd == "empty")
             b.append((ids, w, torch.randn(5, H, generator=g).to(torch.bfloat16).to(dev), None))
-        fz.qsend_joint(b, row_map, band_map, None, 3, jbuf)
-        if delay_cycles:
-            torch.cuda._sleep(delay_cycles)
-        o3 = torch.zeros(10, H, dtype=torch.bfloat16, device=dev)
+        o3 = torch.zeros(5 * len(kinds), H, dtype=torch.bfloat16, device=dev)
         ev0, ev1 = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+        torch.cuda.synchronize()
+        torch.cuda._sleep(2_000_000)                     # ~1 ms of GPU: everything below is queued behind it
+        fz.qsend_joint(b, row_map, band_map, None, 3, jbuf)
         ev0.record()
-        fz.finish_joint([(o3[:5], None, None), (o3[5:], None, None)], jbuf)
+        fz.finish_joint([(o3[5 * k:5 * k + 5], None, None) for k in range(len(kinds))], jbuf)
         ev1.record()
         torch.cuda.synchronize()
-        return jbuf["status"][:2].tolist(), ev0.elapsed_time(ev1) * 1000
+        return jbuf["status"][:len(kinds)].tolist(), ev0.elapsed_time(ev1) * 1000
 
-
-    per = fz.per_block_ns / 1000
-    spans = {}
-    for name, e0, delay in (("both sent", False, 0), ("call 0 empty", True, 0), ("finish 1 ms late", False, 2_000_000)):
-        sts, us = min((timed_batch(e0, delay) for _ in range(5)), key=lambda r: r[1])
-        spans[name] = (sts, us)
-    ok3 = spans["both sent"][0] == [1, 1] and 60 + per - 15 <= spans["both sent"][1] < 60 + per + 150
-    ok3 &= spans["call 0 empty"][0] == [3, 1] and 55 <= spans["call 0 empty"][1] < 60 + per - 20
-    ok3 &= spans["finish 1 ms late"][0] == [1, 1] and 55 <= spans["finish 1 ms late"][1] < 60 + per - 20
-    check(f"deadlines: a missing result gives up after today's bound (60 us), call 1 after call 0's allowance ({per:.0f} us "
-          "from its publish) too, not when call 0 was empty, and not when the finish starts long after the publish", ok3,
-          "(" + ", ".join(f"{k}: statuses {v[0]} span {v[1]:.0f} us" for k, v in spans.items()) + ")")
+    # (kinds, statuses, span bounds in us: today's chain of 60-us windows, plus launch / exit slack)
+    DL = ((["miss"], [1], (58, 85)), (["miss", "miss"], [1, 1], (118, 150)), (["empty", "miss"], [3, 1], (58, 85)),
+          (["miss", "miss", "miss"], [1, 1, 1], (178, 215)), (["miss", "empty", "miss"], [1, 3, 1], (118, 150)),
+          (["empty", "empty", "miss", "miss"], [3, 3, 1, 1], (118, 150)))
+    res3, ok3 = [], True
+    for kinds, want, (lo, hi) in DL:
+        sts, us = min((timed_batch(kinds) for _ in range(3)), key=lambda r: r[1])
+        ok = sts == want and lo <= us < hi and jbuf["count"].tolist() == [0, 0, 0, 0] and \
+            jbuf["done"].tolist() == [0, 0, 0, 0]
+        ok3 &= ok
+        res3.append(f"{'/'.join(kinds)}: {sts} {us:.0f} us{'' if ok else ' (want ' + str(want) + f' in [{lo}, {hi}))'}")
+    check("deadlines as today's finishes one after the other: with every result missing call j gives up ~60 (j + 1) "
+          "us after the finish started, an empty call takes no window; tickets and done times cleared", ok3,
+          "(" + "; ".join(res3) + ")")
 
     # ---------------------------------------------------------------------------------------------------- 4. a graph
     reset_seg()

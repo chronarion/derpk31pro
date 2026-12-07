@@ -36,10 +36,10 @@ def check(name, ok, detail=""):
 
 # ---------------------------------------------------------------------------------------------------- 1. layout
 off = {f: getattr(band._Joint, f).offset for f in ("blk", "nb", "pad0", "jtags", "jtpub", "jstatus", "jcount",
-                                                     "per_block_ns")}
-check("_Joint = JointArgs: 720 bytes, blk 0, nb 672, jtags 680, jtpub 688, jstatus 696, jcount 704, per_block_ns 712",
+                                                     "jdone")}
+check("_Joint = JointArgs: 720 bytes, blk 0, nb 672, jtags 680, jtpub 688, jstatus 696, jcount 704, jdone 712",
       ctypes.sizeof(band._Joint) == 720 and off == {"blk": 0, "nb": 672, "pad0": 676, "jtags": 680, "jtpub": 688,
-                                                    "jstatus": 696, "jcount": 704, "per_block_ns": 712}, f"({off})")
+                                                    "jstatus": 696, "jcount": 704, "jdone": 712}, f"({off})")
 
 # ---------------------------------------------------------------------------------------------------- 2. packing
 lib = os.environ.get("K31_BAND_J_LIB", "/engine/band/librtxband_fused_j.so")
@@ -62,7 +62,7 @@ if fz is not None:
     fz.lib = types.SimpleNamespace(rtxband_fused_qsend_joint=catch("send"), rtxband_fused_finish_joint=catch("finish"),
                                    rtxband_fused_qsend=None)
     torch.cuda.current_stream = lambda *a, **k: types.SimpleNamespace(cuda_stream=0)
-    jbuf = {k: torch.zeros(4, dtype=torch.int64) for k in ("tags", "tpub", "status")}
+    jbuf = {k: torch.zeros(4, dtype=torch.int64) for k in ("tags", "tpub", "status", "done")}
     jbuf["count"] = torch.zeros(4, dtype=torch.int32)
     g = torch.Generator().manual_seed(1)
     rm, bm, stats = torch.zeros(896, dtype=torch.int32), torch.zeros(896, dtype=torch.int32), torch.zeros(3, dtype=torch.int32)
@@ -74,7 +74,7 @@ if fz is not None:
     fz.qsend_joint(blocks, rm, bm, stats, 37, jbuf, cap=8)
     j = band._Joint.from_buffer_copy(caught["send"][0])
     ok = j.nb == 3 and j.jtags == jbuf["tags"].data_ptr() and j.jcount == jbuf["count"].data_ptr() and \
-        j.per_block_ns == fz.per_block_ns and caught["send"][1] == (fz.qsend_v,)
+        j.jdone == jbuf["done"].data_ptr() and caught["send"][1] == (fz.qsend_v,)
     for k, (ids, w, x, sv) in enumerate(blocks):
         f = j.blk[k]
         ok &= (f.ids, f.w, f.x, f.served, f.T, f.layer, f.stats, f.row_map, f.band_map) == \
@@ -230,7 +230,8 @@ def run(j_on: bool, sizes, nchunks: int, mean: bool, empty: int):
         cut_mean=torch.zeros(4) if mean else None, jtags=torch.zeros(4, dtype=torch.int64),
         jserved=torch.zeros(4, 16 * 16, dtype=torch.int32), jserved_rows=torch.zeros(T, 16, dtype=torch.int32),
         jbuf={"tags": torch.zeros(4, dtype=torch.int64), "tpub": torch.zeros(4, dtype=torch.int64),
-              "status": torch.zeros(4, dtype=torch.int64), "count": torch.zeros(4, dtype=torch.int32)},
+              "status": torch.zeros(4, dtype=torch.int64), "count": torch.zeros(4, dtype=torch.int32),
+              "done": torch.zeros(4, dtype=torch.int64)},
         jrstd=torch.zeros(T), up_eps=1e-6, band_stats=None, band_cap=None,
         jstagers=[(lambda gr: (lambda ptr, stage: launch(f"stage {gr}")))(gr) for gr in range(hook.GROUPS)],
         bank_ptr=0, strong=3, score=None, stats=None, resmax=16, stage_cap=None, _gb=gbs)

@@ -314,8 +314,9 @@ J0 = os.environ.get("K31_J0", "0") == "1"
 # K31_BAND_J=1 (1.6, Fable round 16's J; off by default; needs a band library with the joint kernels, e.g.
 # K31_BAND_FUSED_LIB=librtxband_fused_j.so): level 2's band calls go out in one send launch (block j = verify block
 # j's send: the same plan, bytes and tag protocol, seq = the state's + 1 + j), MegaMoE waits for it (as K31_J0), one
-# cut-mean launch takes all rows (the served flags row by row), and one finish launch adds every block's rows, block j
-# with a deadline from its publish time (band.py finish_joint). The same request bytes, RTX rows and per-row adds.
+# cut-mean launch takes all rows (the served flags row by row), and one finish launch adds every block's rows (call j's
+# bound opens when call j - 1 is done, as today's finishes one after the other; band.py finish_joint). The same request
+# bytes, RTX rows and per-row adds.
 BAND_J = os.environ.get("K31_BAND_J", "0") == "1"
 BAND_NSLOT = 4                      # band_mailbox.h NSLOT: calls the mailbox holds before one is finished
 _JT: dict = {"on": False, "r0": 0, "msum": None, "checks": {}, "seen": set(), "level": {}}
@@ -1613,7 +1614,7 @@ def _bind_joint(dev, layout) -> None:
                 raise RuntimeError("K31_BAND_J needs the fused band library with the joint kernels "
                                    "(K31_BAND_FUSED_LIB=librtxband_fused_j.so) and K31_TAIL1=1")
             _LOG(f"K31_BAND_J: level 2's band calls in one send and one finish launch ({fz.lib_path}; send variant "
-                 f"{fz.qsend_v}, the finish's allowance {fz.per_block_ns / 1000:.0f} us per earlier call)")
+                 f"{fz.qsend_v}; call j's bound opens when call j - 1 is done, as today's finishes)")
     e4 = split_blocks(4 * _SPLIT["P"], _SPLIT["block"], _SPLIT["rows"])
     _LOG(f"K31_DECODE_JOINT={DECODE_JOINT}: decode batches of {_SPLIT['rows'] + 1}..{SPLIT_MAX} rows share the dense "
          f"parts of a MoE layer per chunk of <= {JOINT_DENSE_ROWS} rows"

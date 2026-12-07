@@ -461,8 +461,8 @@ try:
     # one after the other with tag copies, then fused finishes one after the other), on the live service: out (with
     # msum) and the RMSNorm statistics bit for bit, stats and served flags, statuses per call (an empty call in some
     # batches) and the state's counters.
-    # Then B = 4 batches at the serving bound (60 us; J: + 55 us per earlier call from its publish): timeouts counted
-    # for both paths (information: the RTX's service time decides them)
+    # Then B = 4 batches at the serving bound (60 us; J keeps today's chain: call j's window opens when call j - 1 is
+    # done), each path in a CUDA graph: timeouts counted for both (information: the RTX's service time decides them)
     if fz.has_joint:
         jbuf = band.joint_buffers(dev)
         bad9, n9, n_calls9, n_empty9 = 0, 0, 0, 0
@@ -539,38 +539,54 @@ try:
         check("J: joint send + joint finish (B = 2 / 4) bit-equal to today's level 2 sends and finishes on the live "
               "service: out, rstd, stats, served flags, statuses, counters, seq", bad9 == 0 and n_empty9 > 0,
               f"({n9} batches, {n_calls9} calls, {n_empty9} empty)")
-        # the serving bound: timeouts of B = 4 batches, today's level 2 against J (information)
+        # the serving bound: timeouts of B = 4 batches, today's level 2 against J, each path in one CUDA graph (as the
+        # server runs them: no host gaps between the launches) with new routings copied in before every replay
+        # (information: J's finish keeps today's chain of windows, so it should not time out more often)
+        L = LAYERS[0]
+        bmap = torch.tensor(m[L], device=dev)
+        _i, _w, row, _ = routing(L, 5, g)
+        row_d = row.to(dev)
+        bi = [torch.zeros(5, 16, dtype=torch.int32, device=dev) for _ in range(4)]
+        bw = [torch.zeros(5, 16, dtype=torch.float32, device=dev) for _ in range(4)]
+        bx = [torch.zeros(5, 3584, dtype=torch.bfloat16, device=dev) for _ in range(4)]
+        out = torch.zeros(20, 3584, dtype=torch.bfloat16, device=dev)
+        tg = torch.zeros(4, dtype=torch.int64, device=dev)
+
+        def today():
+            for k in range(4):
+                fz.qsend(bi[k], bw[k], row_d, bmap, bx[k], None, L)
+                tg[k:k + 1].copy_(gb.st[1:2])
+            for k in range(4):
+                gb.st[1:2].copy_(tg[k:k + 1])
+                fz.finish(out[5 * k:5 * k + 5], timeout_us=60)
+
+        def joint():
+            fz.qsend_joint([(bi[k], bw[k], bx[k], None) for k in range(4)], row_d, bmap, None, L, jbuf)
+            fz.finish_joint([(out[5 * k:5 * k + 5], None, None) for k in range(4)], jbuf, timeout_us=60)
         tmo = {}
-        for name in ("today", "J"):
+        for name, fn in (("today", today), ("J", joint)):
+            s_ = torch.cuda.Stream()
+            s_.wait_stream(torch.cuda.current_stream())
+            gr = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(gr, stream=s_):
+                fn()
+            torch.cuda.synchronize()
+            time.sleep(0.01)
             c0 = gb.counters()
             for trial in range(40):
-                L = LAYERS[trial % 2]
-                bmap = torch.tensor(m[L], device=dev)
-                blk = []
                 for k in range(4):
-                    ids, w, row, _ = routing(L, 5, g)
-                    blk.append((ids.to(dev).contiguous(), w.to(dev).float().contiguous(),
-                                (torch.randn(5, 3584, generator=g) * 0.5).to(torch.bfloat16).to(dev)))
-                row_d = row.to(dev)
-                out = torch.zeros(20, 3584, dtype=torch.bfloat16, device=dev)
-                if name == "today":
-                    tg = torch.zeros(4, dtype=torch.int64, device=dev)
-                    for k, (i_, w_, x_) in enumerate(blk):
-                        fz.qsend(i_, w_, row_d, bmap, x_, None, L)
-                        tg[k:k + 1].copy_(gb.st[1:2])
-                    for k in range(4):
-                        gb.st[1:2].copy_(tg[k:k + 1])
-                        fz.finish(out[5 * k:5 * k + 5], timeout_us=60)
-                else:
-                    fz.qsend_joint([(i_, w_, x_, None) for i_, w_, x_ in blk], row_d, bmap, None, L, jbuf)
-                    fz.finish_joint([(out[5 * k:5 * k + 5], None, None) for k in range(4)], jbuf, timeout_us=60)
+                    ids, w, _r, _ = routing(L, 5, g)
+                    bi[k].copy_(ids)
+                    bw[k].copy_(w.float())
+                    bx[k].copy_((torch.randn(5, 3584, generator=g) * 0.5).to(torch.bfloat16))
+                gr.replay()
                 torch.cuda.synchronize()
                 time.sleep(0.002)                            # the RTX done with late calls before the next batch
             c1 = gb.counters()
             tmo[name] = (c1["n_timeout"] - c0["n_timeout"], c1["n_added"] - c0["n_added"])
-        print(f"INFO J serving bound: 40 batches of 4 calls at 60 us: today's level 2 {tmo['today'][0]} timeouts "
-              f"({tmo['today'][1]} added), J {tmo['J'][0]} timeouts ({tmo['J'][1]} added; + {fz.per_block_ns // 1000} us "
-              f"per earlier call)", flush=True)
+        print(f"INFO J serving bound: 40 batches of 4 calls at 60 us, each path in a CUDA graph: today's level 2 "
+              f"{tmo['today'][0]} timeouts ({tmo['today'][1]} added), J {tmo['J'][0]} timeouts ({tmo['J'][1]} added)",
+              flush=True)
 finally:
     if side.poll() is None:
         side.send_signal(signal.SIGTERM)
