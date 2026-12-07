@@ -5,8 +5,9 @@ as sources (2-9), with the prefix update (delta), with or without the block writ
 
 Per case and row count (ROWS, default 5,1,10): us per call in CUDA graphs of R calls over 8 input sets (quiet GPU;
 the inputs are 0.6 MB at 5 rows, so where they sit hardly matters), and the outputs against the native op's: largest
-difference in units of the BF16 output's last place, share of outputs that differ, and the prefix update and block
-write bit for bit. The Triton launch is vLLM's own fallback
+difference in units of the BF16 output's last place, floored at the row's scale (ulp_diff: the unit at max(|a|, the
+row's RMS x 2^-6); the unfloored largest is printed too, for information), share of outputs that differ, and the
+prefix update and block write bit for bit. The Triton launch is vLLM's own fallback
 (source tiles of 4 and 8 warps below 256 rows), plus NW=4 (4 warps) for comparison.
   python3 tests/bench_attn_res.py      (in the vLLM image on the GB300; OUT = a JSON file)
 """
@@ -56,13 +57,23 @@ def inputs(T, g):
     return [t.to(dev) for t in (prefix, delta, blocks, nw, qk, onw)]
 
 
+FLOOR = 2.0 ** -6          # the ulp's floor: an output below the row's RMS x FLOOR counts as that size
+
+
 def ulp_diff(a, b):
-    """Largest |a - b| in units of the BF16 last place at |a|, and the share of elements that differ."""
+    """Largest |a - b| in units of the BF16 last place at |a|, floored at the row's scale (the unit at max(|a|, the
+    row's RMS x 2^-6)): the Triton and native sum orders and the native op's approximate exp2 put outputs that nearly
+    cancel (2e-8 .. 9e-6 x their row's RMS) hundreds or thousands of units apart at their own size, without either
+    being less accurate for the row (review 18:20). Returns (floored max, unfloored max, share of elements that
+    differ)."""
     af, bf = a.float(), b.float()
     ne = (a.view(torch.int16) != b.view(torch.int16))
-    e = torch.floor(torch.log2(af.abs().clamp_min(1e-30)))
-    ulp = torch.exp2(e - 7)
-    return float(((af - bf).abs() / ulp).max()), float(ne.float().mean())
+    rms = af.pow(2).mean(-1, keepdim=True).sqrt()
+
+    def worst(mag):
+        e = torch.floor(torch.log2(mag.clamp_min(1e-30)))
+        return float(((af - bf).abs() / torch.exp2(e - 7)).max())
+    return worst(torch.maximum(af.abs(), rms * FLOOR)), worst(af.abs()), float(ne.float().mean())
 
 
 def timed(fn, sets):
@@ -110,7 +121,7 @@ def main():
             ya = native_call(pa, d if with_delta else None, ba, nw, qk, onw, k, widx)
             yb = triton_call(pb, d if with_delta else None, bb, nw, qk, onw, k, widx)
             torch.cuda.synchronize()
-            ulp, share = ulp_diff(ya, yb)
+            ulp, ulp_raw, share = ulp_diff(ya, yb)
             same_prefix = bool(torch.equal(pa.view(torch.int16), pb.view(torch.int16)))
             same_blocks = bool(torch.equal(ba.view(torch.int16), bb.view(torch.int16)))
             # times: the prefix grows by delta on every call (in place); fine for timing
@@ -119,11 +130,13 @@ def main():
             tt4 = timed(lambda s: triton_call(s[0], s[1] if with_delta else None, s[2], s[3], s[4], s[5], k, widx,
                                               num_warps=4, block_l=4 if k > 1 else 1), sets)
             r = {"rows": T, "case": name, "native_us": round(tn, 2), "triton_us": round(tt, 2),
-                 "triton_nw4_us": round(tt4, 2), "max_ulp": round(ulp, 2), "share_differ": round(share, 4),
+                 "triton_nw4_us": round(tt4, 2), "max_ulp": round(ulp, 2), "max_ulp_unfloored": round(ulp_raw, 2),
+                 "share_differ": round(share, 4),
                  "prefix_same": same_prefix, "blocks_same": same_blocks}
             res.append(r)
             print(f"ATTNRES T={T} {name:32s} native {tn:6.2f} us | triton {tt:6.2f} us (4 warps {tt4:6.2f}) | "
-                  f"outputs: max {ulp:.1f} ulp, {100 * share:.2f}% differ | prefix {'same' if same_prefix else 'DIFF'}"
+                  f"outputs: max {ulp:.1f} ulp at the row's scale (unfloored {ulp_raw:.1f}), {100 * share:.2f}% differ | "
+                  f"prefix {'same' if same_prefix else 'DIFF'}"
                   f" | blocks {'same' if same_blocks else 'DIFF'}", flush=True)
     if os.environ.get("OUT"):
         json.dump(res, open(os.environ["OUT"], "w"), indent=1)
