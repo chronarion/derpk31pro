@@ -7,6 +7,8 @@ some of that closeness for over 100 tokens per second.
 
 **New in 1.5:** `fast` decodes faster when several conversations are in flight: 158.0 / 209.8 tokens per second
 with 2 / 4 conversations (1.4: 141.2 / 183.0, measured in the same hour); with one it decodes as fast as 1.4.
+`default` decodes 82.1 / 110.5 / 136.7 tokens per second with 1 / 2 / 4 conversations (last measured on 1.3: 74.6 /
+94.0 / 110.6).
 When conversations decode together, the GB300 now hands the RTX PRO 6000 all of their expert requests in one go
 before its own expert kernel starts, and takes the answers back in one go after it. Before, a request that was not on
 its way yet when that kernel started had to wait until it finished, because the kernel occupies every processor of
@@ -57,7 +59,7 @@ MegaMoE, the expert kernel from DeepGEMM, which computes a whole expert layer in
 
 | profile | decode, 1 / 2 / 4 conversations at once | reading a prompt (32K / 128K tokens) | GPQA Diamond (198 questions) |
 |---|---|---|---|
-| `default` (GB300 + RTX PRO 6000) | 74.6 / 94.0 / 110.6 tokens/s (1.3) | 3,231 / 3,709 tokens/s (1.3) | 186.3 (runs: 186, 185, 188; 1.0) |
+| `default` (GB300 + RTX PRO 6000) | 82.1 / 110.5 / 136.7 tokens/s (1.5) | 3,833 / 4,019 tokens/s (1.5) | 186.3 (runs: 186, 185, 188; 1.0) |
 | `nortx` (GB300 alone) | 72.0 / 86.4 / 108.9 tokens/s (1.3) | 3,822 / 4,100 tokens/s (1.3) | 183 (one run of 1.1; 1.0: 187.0, runs 188, 186); 1.2: 3 of 3 long-reasoning spot checks |
 | `fast` (GB300 + RTX PRO 6000) | 102.2 / 158.0 / 209.8 tokens/s (1.5) | 3,821 / 4,049 tokens/s (1.5) | not measured |
 | `fast-nortx` (GB300 alone) | 88.3 / not measured / not measured (before 1.4) | 2,246 / 2,215 tokens/s (before 1.4) | not measured |
@@ -78,7 +80,8 @@ with the settings `fast` had before).
 - **What 1.5 re-measured:** `fast` against 1.4 on lil-bench in the same hour, one run each: decode 102.2 / 158.0
   / 209.8 tokens/s at 1 / 2 / 4 conversations (1.4: 106.8 / 141.2 / 183.0; 42.31 engine steps per
   second with one conversation, 1.4: 42.44), prompts 3,821 / 4,049 tokens/s at 32K / 128K (1.4: 3,906
-  / 4,080).
+  / 4,080). `default`, one run on 1.5: decode 82.1 / 110.5 / 136.7 tokens/s at 1 / 2 / 4 conversations (1.3:
+  74.6 / 94.0 / 110.6), prompts 3,833 / 4,019 tokens/s at 32K / 128K (1.3: 3,231 / 3,709).
 - **What 1.4 re-measured:** `fast` against 1.3 on lil-bench in the same hour, one run each: decode 101.9 /
   139.3 / 181.4 tokens/s at 1 / 2 / 4 conversations (1.3: 105.4 / 141.8 / 175.7; 42.00 engine steps per
   second against 41.38 for one conversation), prompts 3,775 / 3,990 tokens/s at 32K / 128K (1.3: 2,246 /
