@@ -2740,6 +2740,13 @@ if os.environ.get("K31_KV_HOST", "0") == "1":
     for _name, _fn in _kvtier.patches().items():
         _prev = PATCHES.get(_name)
         PATCHES[_name] = _fn if _prev is None else (lambda m, _a=_prev, _b=_fn: (_a(m), _b(m)))
+# K31_SSM_CHECK=1 (test servers only, ssmcheck.py): with --use-replayssm, the KDA states the commit writes are checked
+# against per-row slots from vLLM's native kernel for a few layers. Its patches run after an existing entry.
+if os.environ.get("K31_SSM_CHECK", "0") == "1":
+    from . import ssmcheck as _ssmcheck
+    for _name, _fn in _ssmcheck.patches().items():
+        _prev = PATCHES.get(_name)
+        PATCHES[_name] = _fn if _prev is None else (lambda m, _a=_prev, _b=_fn: (_a(m), _b(m)))
 
 
 class _Finder(importlib.abc.MetaPathFinder):
