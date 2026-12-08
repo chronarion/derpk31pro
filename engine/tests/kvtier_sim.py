@@ -56,7 +56,7 @@ M64 = (1 << 64) - 1
 MUL = 6364136223846793005
 INC = 1442695040888963407
 BPB = 613_941_248          # bytes per block on the server: 16,384 x (24 x (576 + 132) + 5 x 4,096)
-PEN = "k31-penclaw-d6c82b91517e2d8f"
+PEN = "salt-b-d6c82b91517e2d8f"
 TINY = os.path.join(os.environ.get("TMPDIR", "/tmp"), "kvtier-sim-model")   # a model config for vLLM's ModelConfig
 os.makedirs(TINY, exist_ok=True)
 with open(os.path.join(TINY, "config.json"), "w") as _f:
@@ -633,7 +633,7 @@ def sc_basic(a):
 
 
 def sc_salt(a):
-    """Same prompt under two salts (stock and penclaw): never a shared block, from GPU memory or from the host."""
+    """Same prompt under two salts (none and salt B): never a shared block, from GPU memory or from the host."""
     sim = mk(a)
     conv = toks(7, a.prompt)
 
@@ -645,27 +645,27 @@ def sc_salt(a):
             turn(sim, f"{tag}{i}", toks(hash(tag) % 1000 + i, a.fill_prompt), 20)
 
     d, ta = turn(sim, "stock1", conv, 100, salt=None)
-    show("stock turn 1", d, sim)
+    show("unsalted turn 1", d, sim)
     d, _ = turn(sim, "pen-gpu", conv, 100, salt=PEN + "-a")
-    show("penclaw-a, same prompt, stock blocks in GPU memory and in the host store", d, sim)
-    none(d, "penclaw-a")
+    show("salt B-a, same prompt, unsalted blocks in GPU memory and in the host store", d, sim)
+    none(d, "salt B-a")
     fill("F")
     d, tb = turn(sim, "pen1", conv, 100, salt=PEN)
-    show("penclaw, same prompt, stock blocks only in the host store", d, sim)
-    none(d, "penclaw")
+    show("salt B, same prompt, unsalted blocks only in the host store", d, sim)
+    none(d, "salt B")
     d, _ = turn(sim, "key1", conv, 100, salt=PEN + "-keyB")
-    show("penclaw-keyB, same prompt, penclaw blocks in GPU memory", d, sim)
-    none(d, "penclaw-keyB")
+    show("salt B-keyB, same prompt, salt B blocks in GPU memory", d, sim)
+    none(d, "salt B-keyB")
     fill("G")
     d, _ = turn(sim, "stock2", ta + toks(8, 200), 100, salt=None)
-    show("stock turn 2 (its own blocks, from the host store)", d, sim)
-    assert d.get("ext_now", 0) > 0, "stock turn 2 found nothing in the host store"
+    show("unsalted turn 2 (its own blocks, from the host store)", d, sim)
+    assert d.get("ext_now", 0) > 0, "the unsalted turn 2 found nothing in the host store"
     fill("H")
     d, _ = turn(sim, "pen2", tb + toks(8, 200), 100, salt=PEN)
-    show("penclaw turn 2 (its own blocks, from the host store)", d, sim)
+    show("salt B turn 2 (its own blocks, from the host store)", d, sim)
     d, _ = turn(sim, "nosalt-on-pen", tb + toks(9, 200), 100, salt=None)
-    show("stock request on the penclaw conversation's tokens", d, sim)
-    assert d.get("local_seen", 0) + d.get("ext_now", 0) <= len(conv), "stock reused penclaw blocks past the shared prompt"
+    show("unsalted request on the salt B conversation's tokens", d, sim)
+    assert d.get("local_seen", 0) + d.get("ext_now", 0) <= len(conv), "the unsalted request reused salt B blocks past the shared prompt"
     log("stats", sim.stat, "boundary", sim.boundary())
     return sim
 

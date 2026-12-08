@@ -82,7 +82,7 @@ if "sizing" in SECTIONS:
     cap = (44 << 30) // BPB                              # 76: what --kv-offloading-size 44 gives
     G = lambda x: int(x * GIB)                           # noqa: E731
     grid = [  # (name, MemAvailable, container (limit, room) or None, cap, blocks wanted)
-        ("the KVT boot (74.3 available, 96.0 room under 464)", 74.3, (G(464), G(96.0)), cap, cap),
+        ("a measured boot (74.3 available, 96.0 room under 464)", 74.3, (G(464), G(96.0)), cap, cap),
         ("other work holds 20 GiB more (54.3 available)", 54.3, (G(464), G(76.0)), cap, int(G(34.3) // BPB)),
         ("38 GiB available: 18 left, under 20", 38.0, (G(464), G(60.0)), cap, 1),
         ("the container is the limit (30 GiB of room)", 100.0, (G(450), G(30.0)), cap, int(G(26.0) // BPB)),
