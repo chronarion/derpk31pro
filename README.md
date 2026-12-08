@@ -5,15 +5,15 @@ answered right (average of three runs; Moonshot reports 94.2%, 186.5 of 198), at
 conversation and 111 for four at once, reading prompts at 3,200 to 4,100 tokens per second. A `fast` profile trades
 some of that closeness for over 100 tokens per second.
 
-**New in 1.6:** a conversation you come back to starts answering within a second or two instead of being read again
-from its first token. GPU memory holds the context of only about two long conversations; the engine now also keeps the
+**New in 1.6:** a conversation you come back to starts answering in a few seconds instead of being read again from
+its first token. GPU memory holds the context of only about two long conversations; the engine now also keeps the
 context of recent conversations in CPU memory and copies a returning one back. A returning 64K-token conversation got
-its first token after 1.10 s (read again: 14.9 s), a 240K one after 2.22 s (57.9 s); in a replay of three agent
-sessions the slowest turns (95th percentile) waited 4.9 s instead of 12.3 s, with 202K prompt tokens read again
-instead of 354K. Decoding is as fast as in 1.5. The copies are exact, so answers do not change. It uses CPU memory the
-engine does not need, sized at start-up: 44 GiB on a DGX Station with the `default` profile, less on a host with less
-room, and off when there is too little to be useful. `KV_HOST_GB=0` in `config.env` turns it off (see [Conversations
-that come back](#conversations-that-come-back)). Upgrading: pull; nothing to download or build.
+its first token after 3.73 s (read again: 16.3 s), a 240K one after 1.96 s (58.5 s); in a replay of three agent sessions
+the slowest turns (95th percentile) waited 4.9 s instead of 12.3 s, with 202K prompt tokens read again instead of 354K.
+Decoding is as fast as in 1.5. The copies are exact: a conversation continues as if it had stayed in GPU memory. It uses
+CPU memory the engine does not need, sized at start-up: 44 GiB on a DGX Station with the `default` profile, less on a
+host with less room, and off when there is too little to be useful. `KV_HOST_GB=0` in `config.env` turns it off (see
+[Conversations that come back](#conversations-that-come-back)). Upgrading: pull; nothing to download or build.
 
 Notes on earlier versions are in the [release notes](https://github.com/chronarion/derpk31pro/releases).
 
@@ -267,32 +267,35 @@ GPQA, at about 76 tokens/s for one conversation instead of about 103.
 
 GPU memory keeps the context of recent conversations (16 GiB: about two idle 128K-token conversations beside a running
 one). Since 1.6 the engine also keeps that context in CPU memory: a conversation that has dropped out of GPU memory is
-copied back when it returns instead of being read again from its first token. The copies are exact, so answers do not
-change; only the wait before the first token does.
+copied back when it returns instead of being read again from its first token. The copies are exact: a conversation
+continues as if it had stayed in GPU memory.
 
 | A conversation that comes back (DGX Station, `default`) | First token |
 |---|---|
-| 64K tokens, still in GPU memory | 1.09 s |
-| 64K tokens, from CPU memory | 1.10 s |
-| 64K tokens, read again | 14.9 s |
-| 240K tokens, still in GPU memory | 2.14 s |
-| 240K tokens, from CPU memory | 2.22 s |
-| 240K tokens, read again | 57.9 s |
+| 64K tokens, still in GPU memory | 2.27 s |
+| 64K tokens, from CPU memory | 3.73 s |
+| 64K tokens, read again | 16.3 s |
+| 240K tokens, still in GPU memory | 2.00 s |
+| 240K tokens, from CPU memory | 1.96 s |
+| 240K tokens, read again | 58.5 s |
 
 Each return adds 300 new tokens to the previous turn's prompt and answer. In a replay of three interleaved agent
 sessions (growing to 60-110K tokens each, with short side requests between their turns), the slowest turns (95th
 percentile) waited 4.9 s for their first token instead of 12.3 s, and 202K prompt tokens were read again instead of
-354K. Decoding is as fast as without the store.
+354K. Decoding is as fast as without the store. The table is one run of each, on a server set up as it ships. The 64K
+return from CPU memory came right after the engine had first read that text, while it was still moving the experts
+that text used into GPU memory; with that movement paused, a 64K return from CPU memory took as long as one from GPU
+memory (1.10 s against 1.09 s).
 
 The store uses CPU memory the engine does not need, and sizes itself: after the model has loaded, the engine takes the
-most that leaves 20 GiB of the host's memory available and fits its memory limit, up to 44 GiB. On a DGX Station that
-is 44 GiB with the `default` and `fast` profiles. The `nortx` profiles keep more experts in CPU memory, so the store
-gets what is left beside them (at most 34 GiB on a 494-GiB host). On a host with less memory, or with other work using
-it, the store is smaller, and under 20 GiB it stays off, because it would hold little that GPU memory does not; the
-start-up log says which in one line. `KV_HOST_GB=N` in `config.env` asks for exactly N GiB (the start stops with a
-plain message if that does not fit), and `KV_HOST_GB=0` turns the store off. Context moves in pieces of 16,384 tokens
-(585.7 MiB each): 44 GiB holds about a dozen idle 64K-token conversations, or four of 240K. A restart empties the
-store.
+most that leaves 20 GiB of the host's memory available and fits its memory limit, up to 44 GiB. On a DGX Station that is
+44 GiB with the `default` and `fast` profiles. The `nortx` profiles keep more experts in CPU memory, so the store gets
+what is left beside them (at most 34 GiB on a 494-GiB host; on ours: `nortx` 31.46 GiB, `fast-nortx` 31.46 GiB). On a
+host with less memory, or with other work using it, the store is smaller, and under 20 GiB it stays off, because it
+would hold little that GPU memory does not; the start-up log says which in one line. `KV_HOST_GB=N` in `config.env` asks
+for exactly N GiB (the start stops with a plain message if that does not fit), and `KV_HOST_GB=0` turns the store off.
+Context moves in pieces of 16,384 tokens (585.7 MiB each): 44 GiB holds about a dozen idle 64K-token conversations, or
+four of 240K. A restart empties the store.
 
 <details>
 <summary>Settings</summary>
