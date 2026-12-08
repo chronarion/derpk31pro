@@ -17,19 +17,7 @@ before. The experts compute the same results; one sum that feeds the next layer'
 the same order (it used to depend on timing), so an output can differ from 1.4's in the last bit, as it already could
 between two runs of 1.4. Prompts read as fast as in 1.4. Upgrading: pull and run `./build.sh`.
 
-**1.4:** `fast` reads prompts about two thirds faster (3,775 / 3,990 tokens per second at 32K / 128K; 1.3: 2,246 /
-2,371): while the RTX works through a prompt chunk, the engine no longer adds experts to it; `fast` and `fast-nortx`
-also use the 8,192-token chunks, packed scale factors and refitted averages of `default` and `nortx`. Upgrading from
-1.3 needs the packed record store and the refitted average table (see [Getting started](#getting-started)).
-
-**1.3:** the engine no longer depends on how fast or how tuned your model drive is to start up, and tells you when
-the drive slows it down (see [If the log warns about the model drive](#if-the-log-warns-about-the-model-drive)).
-
-**1.2:** the experts' scale factors are stored packed. That changes no computed bit but frees memory: about
-4,200 experts that used to get their average output now have a 2-bit copy or a place in GPU memory (see
-[Packed scale factors](#packed-scale-factors)). Upgrading from 1.1 needs a one-time conversion of the record store,
-which takes minutes on XFS or Btrfs. **1.1** made prompts read 1.5 to 1.9 times as fast as 1.0 (see
-[Reading prompts](#reading-prompts)).
+Notes on earlier versions are in the [release notes](https://github.com/chronarion/derpk31pro/releases).
 
 ## What is derpk31pro
 
@@ -74,7 +62,6 @@ with the settings `fast` had before).
 | `nortx` | 0.109 / 0.122 | 2.06 | 0.99 | 0 of 72 | 0.0598 (1.0: 0.0616) / not measured yet, expected below `fast-nortx`'s 0.0756 |
 | `fast` | 0.101 / 0.105 (science questions only) | 1.90 (science questions only) | not measured | not measured | 0.0896 / 0.0619 |
 | `fast-nortx` | 0.118 / 0.121 (science questions only) | 2.39 (science questions only) | not measured | not measured | 0.1006 / 0.0756 |
-| an early build of `fast` | 0.300 (4 at once) | 10.8 | 3.84 | 6 of 64 | 0.0896 / 0.0619 |
 | the official model, for scale | 0.003 | under 0.01 on science questions, up to 0.8 on chat | 0 | | 0 / 0 |
 
 - **What 1.5 re-measured:** `fast` against 1.4 on lil-bench in the same hour, one run each: decode 102.2 / 158.0
@@ -98,38 +85,6 @@ with the settings `fast` had before).
   on the prompt and the same after it. `fast`'s own closeness with its new maps and averages was not re-measured: in
   earlier measurements the refitted averages lowered KLD by about 12% (`default`, in our reference runner) and the
   packed scale factors by 5-7% (1.2, fixed-text screen); its rows in the closeness table are from before 1.4.
-- **What 1.3 re-measured:** `default`, one conversation, two starts per setting: 29.4 engine steps per second with
-  O_DIRECT against 28.4 with buffered reads (1.2's reads: 28.7-28.8), KLD on the 32-conversation fixed-text screen
-  0.0415 against 0.0417. With every record read slowed to one second on purpose, start-up without the fix failed and
-  1.3 starts normally, serves at about 64 tokens per second and warns. lil-bench, both profiles, the same day:
-  `default` decode 74.6 / 94.0 / 110.6 tokens/s at 1 / 2 / 4 conversations (1.2: 75.0 / 93.0 / 109.9), prompts
-  3,231 / 3,709 tokens/s at 32K / 128K (1.2: 3,282 / 3,211); `nortx` 72.0 / 86.4 / 108.9 (1.2: 71.6 / 86.8 / 108.8),
-  prompts 3,822 / 4,100 (1.2: 3,696 / 4,049). Decode is the same as 1.2 within run-to-run noise; the steps-per-second
-  gain above is too small to show in tokens per second.
-- **What 1.2 re-measured:** the packed forms are checked byte for byte and bit for bit (unit tests on the GB300 and
-  the RTX; MegaMoE on packed rows at decode and prompt sizes). On the development tree the packed scale factors
-  lowered KLD on the fixed-text screen to x0.927 (`nortx`) and x0.953 (`default`), paired. `nortx` ran lil-bench
-  twice and 1.1's `nortx` once, on the same day: prompts 3,696 / 4,049 tokens/s at 32K / 128K against 1.1's 3,762 /
-  4,130 (-2%; 1.2's first run read 3,039 at 128K, which its second did not repeat); decode 71.6 / 86.8 / 108.8
-  tokens/s at 1 / 2 / 4 conversations against 1.1's 73.3 / 91.2 / 113.8 (steps per second -2% / -6% / -2%). Three
-  long-reasoning GPQA questions that 1.0 usually gets right (9,600 to 32,900 tokens each, picked at random): all
-  three right on `nortx`, none looped, including the one 1.1's run left at the token limit. `default`'s own answers
-  with four conversations at once, paired against 1.0 on the same 120 prompts: every difference within the noise
-  (distance 0.0906 against 0.0919, near-impossible tokens 1.10 against 1.23 per 1,000, confident mistakes 0.73
-  against 0.63), no loops. `default` on lil-bench: decode 75.0 / 93.0 / 109.9 tokens/s at 1 / 2 / 4 conversations
-  (1.0: 76.2 / 95.5 / 111.0), prompts 3,282 / 3,211 tokens/s at 32K / 128K (1.1: 3,237 / 3,587; one run each, and
-  `nortx`'s first 1.2 run read low at 128K too, while its second did not).
-- **What 1.1 re-measured:** `default` changes only how prompts are read, so its decode, GPQA and closeness numbers
-  are 1.0's; its prompt numbers are 1.1's (lil-bench, where the GB300 now reaches its power limit while reading). The
-  new prompt settings were checked for closeness on `nortx`: writing its own answers, every difference from 1.0 is within the noise (paired on the same 120 prompts, 0 loops in 240 answers); on
-  32K-token prompts the KLD of the text after the prompt is the same (x0.995), while the prompt's own rows read 2.7%
-  higher, most of it from one sequence of pretraining text. The 262 more experts lowered `nortx`'s KLD on fixed text
-  from 0.0616 to 0.0598 (decode rows, paired: -2.8%). Its one GPQA run of 1.1 scored 183: one run can land about 3.5
-  questions either side of the true score, and 13 of its 15 misses were questions 1.0 also missed in at least one of
-  its five runs. 1.1 measured `nortx`'s prompts on our own prompt bench (cold 32,768- and 131,072-token prompts,
-  where 1.0 read 2,069 / 2,162: x1.64 / x1.85), not lil-bench, and kept 1.0's decode numbers (1.1's checks at one
-  conversation read the same, 72-77 tokens/s). In the long-answer check, 0 of 72 answers looped and none ran out of
-  room.
 - **Speed:** [llm-inference-bench](https://github.com/local-inference-lab/llm-inference-bench) (lil-bench) 1.7.1.
   Decode is its decode cell (a chat prompt, generated tokens counted over 30 s) with 1, 2 or 4 conversations at once,
   the mean of four runs; reading a prompt is the standard profile's prompt length divided by the time to the first
@@ -144,14 +99,11 @@ with the settings `fast` had before).
 - **Writing its own answers:** the engine answers 120 fixed prompts, alone and with four requests running at once, and
   the official model then judges every token it wrote. This catches rare, confident mistakes and damage that only
   appears under load, which KLD on fixed text does not see. The loop count comes from 72 longer answers (up to 32,768
-  tokens). The `fast` rows were measured on 48 science questions only, which read closer than the full set (the early
-  build: 0.22 on them against 0.30 on all 120), and with the settings `fast` had before 1.4. See
+  tokens). The `fast` rows were measured on 48 science questions only, which read closer than the full set, and with
+  the settings `fast` had before 1.4. See
   [Measuring what the engine writes](#measuring-what-the-engine-writes).
 - **KLD on fixed text** (lower is closer): how far the next-token probabilities are from the official model's on text
   the official model would write, read one conversation at a time. See [Measuring KLD](#measuring-kld).
-- **The early build** is `fast` before the decode split (see [Serving several conversations](#serving-several-conversations)):
-  it read well on fixed text, one conversation at a time, and fell apart with four. It is in the table because it is why
-  the second measurement exists.
 
 ## What you need
 
