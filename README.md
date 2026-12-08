@@ -265,6 +265,37 @@ The closer `default` and `nortx` profiles came out of the same work: with four c
 staging more of each token's picks (ranks 0-7 instead of 0-3) and better average outputs paid for themselves in
 GPQA, at about 76 tokens/s for one conversation instead of about 103.
 
+### Conversations that come back (`KV_HOST_GB`, off by default)
+
+GPU memory keeps the context of recent conversations (16 GiB: about two idle 128K-token conversations beside a running
+one). A conversation that has dropped out of it is read again from its first token when it returns, which takes tens
+of seconds for a long one. With `KV_HOST_GB=N` in `config.env`, the engine also keeps up to N GiB of that context in
+CPU memory, and a returning conversation is copied back instead of read again. The copies are exact, so answers do not
+change; only the wait before the first token does.
+
+It needs spare CPU memory beside the engine's own: the engine's memory limit grows by N, and the engine stops at
+start-up with a message if the host cannot hold N GiB with 20 GiB to spare. Context moves in pieces of 16,384 tokens
+(585.5 MiB each), so a small store holds little: 44 GiB holds about a dozen idle 64K-token conversations, or four of
+240K, and below about 20 GiB it holds hardly more than GPU memory does. A restart empties it. When the store is off
+and the host has room for one, the start-up log suggests a size.
+
+<details>
+<summary>Settings</summary>
+
+| Setting | Default | What it does |
+|---|---|---|
+| `KV_HOST_GB` | off | GiB of CPU memory for the store; vLLM's own `SimpleCPUOffloadConnector` (`--kv-offloading-size N --kv-offloading-backend native`), in pinned memory |
+| `K31_KV_HOST_MIN_STORE` | 4096 | prompts shorter than this many tokens store nothing (copies move whole 16,384-token pieces) |
+| `K31_KV_HOST_MIN_HIT` | 1024 | a shorter match in CPU memory is read again instead of copied |
+| `K31_KV_HOST_RESERVE_GB` | 20 | host memory that must stay free beside the store, checked at start-up |
+| `K31_KV_HOST_DEMOTE` | 1 | when the store is full, a conversation's own superseded turns go first |
+| `K31_KV_HOST_AUDIT` | 0 | checks that no request reuses context written under another cache salt |
+
+`k31_engine/kvtier.py` describes what the engine adds to vLLM's connector (among it a fix for prompts whose length
+is a multiple of 64, whose last piece vLLM did not copy).
+
+</details>
+
 ### Packed scale factors
 
 Since 1.2, `default` and `nortx` store the experts' scale factors packed (`fast` and `fast-nortx` since 1.4). Every

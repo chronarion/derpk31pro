@@ -2733,6 +2733,13 @@ PATCHES = {TARGET: _patch_moe, "vllm.v1.worker.gpu_worker": _patch_worker,
               if any(int(x) > 0 for x in str(os.environ.get("K31_PROMPT_FIRST_CHUNK", "0") or "0").split(",")
                      if x.strip()) else {}),
            **{r: _patch_runner for r in RUNNERS}}
+# K31_KV_HOST=1 (k31.sh KV_HOST_GB=N): a second level of the prefix cache in host memory (kvtier.py). Its patches join
+# the table; one on a module that already has an entry runs after that entry.
+if os.environ.get("K31_KV_HOST", "0") == "1":
+    from . import kvtier as _kvtier
+    for _name, _fn in _kvtier.patches().items():
+        _prev = PATCHES.get(_name)
+        PATCHES[_name] = _fn if _prev is None else (lambda m, _a=_prev, _b=_fn: (_a(m), _b(m)))
 
 
 class _Finder(importlib.abc.MetaPathFinder):

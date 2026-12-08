@@ -11,7 +11,7 @@ D=$(cd "$(dirname "$0")" && pwd)
 REPO=$(cd "$D/.." && pwd)
 # Settings passed in the environment win over config.env and the profile (every variable can be overridden from the
 # environment): snapshot them before sourcing, re-apply after
-_caller=$(export -p | grep -E '^declare -x (K31_[A-Z0-9_]*|DRAFT|DRAFT_FINAL|DRAFTS|DRAFT_REJECT|SPEC_EXTRA|KV_BYTES|MAXLEN|MAX_SEQS|MAX_BATCHED|GPU_UTIL|CPUS|BAND_CPUS|MEM_LIMIT|MEGAMOE_FORK|GEN_DEFAULTS|PREFIX_UNIT|ALLOC_CONF|HI2_DIR)=' || true)
+_caller=$(export -p | grep -E '^declare -x (K31_[A-Z0-9_]*|DRAFT|DRAFT_FINAL|DRAFTS|DRAFT_REJECT|SPEC_EXTRA|KV_BYTES|MAXLEN|MAX_SEQS|MAX_BATCHED|GPU_UTIL|CPUS|BAND_CPUS|MEM_LIMIT|MEGAMOE_FORK|GEN_DEFAULTS|PREFIX_UNIT|ALLOC_CONF|HI2_DIR|KV_HOST_GB)=' || true)
 [ -f "$REPO/config.env" ] && . "$REPO/config.env"
 PROFILE=${2:-default}
 [ -f "$D/profiles/$PROFILE.env" ] && . "$D/profiles/$PROFILE.env"
@@ -55,6 +55,22 @@ PORT=${PORT:-8113}
 NAME=${NAME:-derpk31pro}
 MAXLEN=${MAXLEN:-65536}
 log() { echo "[k31 $(date +%T)] $*"; }
+# KV_HOST_GB=N (off by default; 0 or unset = off): a second level of the prefix cache in host memory, N GiB
+# (k31_engine/kvtier.py, vLLM's SimpleCPUOffloadConnector). Conversations that GPU memory no longer holds are copied
+# back from it instead of being read again from their first token. It is memory beside the
+# engine's own: the container's limit (MEM_LIMIT) grows by N, and the engine stops at start-up with a plain message if
+# the host cannot hold the store with 20 GiB to spare (K31_KV_HOST_RESERVE_GB). The store moves blocks of 16,384
+# tokens (585.5 MiB with the profiles' drafter); one of ~17 GiB or less holds little that GPU memory does not hold
+# already. A restart empties it.
+MEMINFO=${MEMINFO:-/proc/meminfo}        # (tests point it at a file of their own)
+mem_bytes() {    # a docker memory size (420g, 512m, 1t, bytes) in bytes; nothing if it is not one
+  local v=${1,,} n u
+  n=${v%%[!0-9]*}; u=${v#"$n"}
+  [ -n "$n" ] || return 1
+  case "$u" in ""|b) echo $n;; k|kb) echo $((n << 10));; m|mb) echo $((n << 20));; g|gb) echo $((n << 30));;
+    t|tb) echo $((n << 40));; *) return 1;; esac
+}
+meminfo_kb() { awk -v k="$1:" '$1 == k {print $2; exit}' "$MEMINFO" 2>/dev/null; }
 # RTX band (K31_BAND_N > 0): a sidecar container on the RTX PRO 6000 holds K31_BAND_N 2-bit records per layer (the
 # experts ranked K31_HBM .. K31_HBM + N - 1 by K31_RANK) and serves the engine's band calls through a /dev/shm mailbox
 RTX=${RTX:-$(gpu_uuid "RTX PRO 6000")}
@@ -139,11 +155,39 @@ up() {
     [ -n "${MEGAMOE_FORK:-}" ] || { log "K31_MM_ALLT / K31_MM_FEW_COMBINE need MEGAMOE_FORK=1 (C1 / C3 are built into the fork's headers)"; return 1; }
     FORK_INC=$D/overlay/megamoe_k31_k/include/deep_gemm
   fi
+  KV_ARGS=()
+  ENGINE_MEM=${MEM_LIMIT:-}
+  case "${KV_HOST_GB:-0}" in
+    0|"") unset K31_KV_HOST K31_KV_HOST_GB ;;
+    *[!0-9]*) log "KV_HOST_GB=$KV_HOST_GB: give a whole number of GiB (0 or unset turns the store off)"; return 1 ;;
+    *)
+      KV_HOST_GB=$((10#$KV_HOST_GB))
+      KV_ARGS=(--kv-offloading-size $KV_HOST_GB --kv-offloading-backend native)
+      export K31_KV_HOST=1 K31_KV_HOST_GB=$KV_HOST_GB
+      _total=$(meminfo_kb MemTotal); _total=$(( ${_total:-0} * 1024 ))
+      if [ -n "${MEM_LIMIT:-}" ]; then
+        _lim=$(mem_bytes "$MEM_LIMIT") || { log "MEM_LIMIT=$MEM_LIMIT: not a memory size (420g, 430000m, ...)"; return 1; }
+        _new=$(( _lim + (KV_HOST_GB << 30) ))
+        if [ $((_new % (1 << 30))) = 0 ]; then ENGINE_MEM=$((_new >> 30))g; else ENGINE_MEM=$_new; fi
+        if [ $_total -gt 0 ] && [ $_new -gt $_total ]; then
+          _fit=$(( (_total - _lim) >> 30 ))
+          log "KV_HOST_GB=$KV_HOST_GB does not fit: the engine's memory limit would become $ENGINE_MEM (MEM_LIMIT $MEM_LIMIT + $KV_HOST_GB GiB), more than this host's $((_total >> 30)) GiB. MEM_LIMIT is the engine's memory without the store; $([ $_fit -gt 0 ] && echo "KV_HOST_GB=$_fit or less fits beside it" || echo "there is no room for a store beside it: KV_HOST_GB=0")."
+          return 1
+        fi
+        log "KV store in host memory: KV_HOST_GB=$KV_HOST_GB; the engine's memory limit $MEM_LIMIT + $KV_HOST_GB GiB = $ENGINE_MEM"
+      else
+        if [ $_total -gt 0 ] && [ $(( (KV_HOST_GB + 20) << 30 )) -gt $_total ]; then
+          log "KV_HOST_GB=$KV_HOST_GB does not fit in this host's $((_total >> 30)) GiB with 20 GiB to spare; KV_HOST_GB=0 turns the store off."
+          return 1
+        fi
+        log "KV store in host memory: KV_HOST_GB=$KV_HOST_GB (no memory limit for the engine)"
+      fi ;;
+  esac
   band_up || { log "the band sidecar did not start"; return 1; }
   log "starting: profile $PROFILE, model $MODEL, mode ${K31_MODE:-hbm}, port $PORT"
   docker run -d --name $NAME --restart no --device nvidia.com/gpu=$GB --ipc host --network host \
     --cap-add SYS_NICE --cap-add IPC_LOCK --ulimit memlock=-1 --ulimit stack=67108864 --ulimit core=0 \
-    --security-opt label=disable ${MEM_LIMIT:+--memory $MEM_LIMIT} ${CPUS:+--cpuset-cpus $CPUS} \
+    --security-opt label=disable ${ENGINE_MEM:+--memory $ENGINE_MEM} ${CPUS:+--cpuset-cpus $CPUS} \
     -v $MODEL:/model:ro -v $NATIVE:/native:ro -v $D:/engine:ro ${DRAFTS:+-v $DRAFT:/draft:ro} -v ${RANK_DIR:-$REPO/tools/runner/universes}:/rank:ro \
     -v $STATE/vllm:/root/.cache/vllm -v $STATE/flashinfer:/root/.cache/flashinfer -v $STATE/triton:/root/.triton \
     -v $STATE/dg:/root/.deep_gemm -v $STATE/nv:/root/.nv -v $STATE/torch_ext:/torch_ext -e TORCH_EXTENSIONS_DIR=/torch_ext \
@@ -156,6 +200,7 @@ up() {
     -e K31_RANK=${K31_RANK:-/rank/rank-native.json} -e K31_HBM=${K31_HBM:-115} ${K31_ROWMAP:+-e K31_ROWMAP=$K31_ROWMAP} \
     -e HF_HUB_OFFLINE=1 -e VLLM_LOGGING_LEVEL=INFO -e PYTHONUNBUFFERED=1 ${EXTRA:-} \
     ${ALLOC_CONF:+-e PYTORCH_CUDA_ALLOC_CONF=$ALLOC_CONF} \
+    ${K31_KV_HOST:+-e VLLM_USE_SIMPLE_KV_OFFLOAD=1} \
     $(env | grep -o "^K31_[A-Z0-9_]*" | grep -vxE "K31_(MODE|NATIVE|RANK|HBM|ROWMAP|HI2|BANK|STRONG|PROMOTE|HALFLIFE|DG_SMS|MERGE_BLOCKS|TIMING)" | sed "s/^/-e /" | tr "\n" " ") \
     --entrypoint /usr/bin/numactl $IMG --membind=0 \
     vllm serve /model --served-model-name kimi-k3.1-pro derpk31pro --trust-remote-code --language-model-only \
@@ -164,12 +209,18 @@ up() {
     --gpu-memory-utilization ${GPU_UTIL:-0.92} ${KV_BYTES:+--kv-cache-memory-bytes $KV_BYTES} \
     --max-model-len $MAXLEN --max-num-seqs ${MAX_SEQS:-4} --max-num-batched-tokens ${MAX_BATCHED:-2048} \
     --disable-flashinfer-autotune ${EAGER:+--enforce-eager} "${SPEC_ARGS[@]}" ${PREFIX_UNIT:+--prefix-match-unit $PREFIX_UNIT} \
+    "${KV_ARGS[@]}" \
     "${HARNESS_ARGS[@]}" "${GEN_ARGS[@]}" \
     --tool-call-parser kimi_k3 --reasoning-parser kimi_k3 --enable-auto-tool-choice \
     --host ${HOST:-127.0.0.1} --port $PORT ${SERVE_EXTRA:+"$SERVE_EXTRA_FLAG"} ${SERVE_EXTRA:+"$SERVE_EXTRA"} >/dev/null || return 1
   for i in $(seq 1 360); do
     if [ "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:$PORT/health)" = 200 ]; then
-      log "ready on :$PORT after $((i * 10)) s"; return 0
+      log "ready on :$PORT after $((i * 10)) s"
+      if [ -z "${K31_KV_HOST:-}" ]; then     # the store is off: say what this host could give it
+        _av=$(meminfo_kb MemAvailable); _n=$(( (${_av:-0} >> 20) - 20 ))
+        [ $_n -ge 40 ] && log "this host could give a KV store in host memory $_n GiB (KV_HOST_GB=$_n; README: Conversations that come back)"
+      fi
+      return 0
     fi
     if [ "$(docker inspect -f '{{.State.Status}}' $NAME 2>/dev/null)" != running ]; then
       log "server died"; docker logs $NAME 2>&1 | grep -vE "^\s*$" | tail -40; return 1
