@@ -21,6 +21,7 @@ STATE=$W/state
 KLD_DIR=$W/state/kl
 RUNNER_IMG=derpk31pro-runner:0.2
 PORT=8199
+KDA_RECOVER=0
 EOC
 cat > "$W/bin/docker" <<'EOS'
 #!/bin/bash

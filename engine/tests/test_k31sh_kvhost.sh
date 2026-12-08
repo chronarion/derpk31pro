@@ -24,6 +24,7 @@ MEANS_DIR=$W/means
 STATE=$W/state
 KLD_DIR=$W/state/kl
 PORT=8199
+KDA_RECOVER=0
 EOC
 cat > "$W/bin/docker" <<'EOS'
 #!/bin/bash

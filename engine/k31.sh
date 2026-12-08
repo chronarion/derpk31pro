@@ -11,7 +11,7 @@ D=$(cd "$(dirname "$0")" && pwd)
 REPO=$(cd "$D/.." && pwd)
 # Settings passed in the environment win over config.env and the profile (every variable can be overridden from the
 # environment): snapshot them before sourcing, re-apply after
-_caller=$(export -p | grep -E '^declare -x (K31_[A-Z0-9_]*|DRAFT|DRAFT_FINAL|DRAFTS|DRAFT_REJECT|SPEC_EXTRA|KV_BYTES|MAXLEN|MAX_SEQS|MAX_BATCHED|GPU_UTIL|CPUS|BAND_CPUS|MEM_LIMIT|MEGAMOE_FORK|GEN_DEFAULTS|PREFIX_UNIT|ALLOC_CONF|HI2_DIR|KV_HOST_GB)=' || true)
+_caller=$(export -p | grep -E '^declare -x (K31_[A-Z0-9_]*|DRAFT|DRAFT_FINAL|DRAFTS|DRAFT_REJECT|SPEC_EXTRA|KV_BYTES|MAXLEN|MAX_SEQS|MAX_BATCHED|GPU_UTIL|CPUS|BAND_CPUS|MEM_LIMIT|MEGAMOE_FORK|GEN_DEFAULTS|PREFIX_UNIT|ALLOC_CONF|HI2_DIR|KV_HOST_GB|KDA_RECOVER)=' || true)
 [ -f "$REPO/config.env" ] && . "$REPO/config.env"
 PROFILE=${2:-default}
 [ -f "$D/profiles/$PROFILE.env" ] && . "$D/profiles/$PROFILE.env"
@@ -116,6 +116,34 @@ down() {
   log "down"
 }
 
+recover_warmup() {
+  # RecoverSSM: vLLM compiles its commit kernels at the first step that samples, not in its own warm-up,
+  # and their variants for a step that mixes a prompt chunk with decode rows at the first such step. Two requests
+  # before "ready" do it: one decodes while a ~600-token prompt is read beside it. A failed request stops the start.
+  local t0=$(date +%s) a b
+  _wu_req() { curl -s -m 600 http://127.0.0.1:$PORT/v1/chat/completions -H 'Content-Type: application/json' -d "$1" \
+    | python3 -I -c 'import json, sys
+try:
+    d = json.load(sys.stdin); c = d["choices"][0]
+    print("ok" if c.get("finish_reason") and d.get("usage", {}).get("completion_tokens") else "no tokens: " + json.dumps(d)[:200])
+except Exception as e:
+    print(f"no answer: {type(e).__name__}")'; }
+  _wu_req '{"model":"kimi-k3.1-pro","messages":[{"role":"user","content":"Count from 1 to 300, separated by spaces."}],"max_tokens":600,"temperature":0,"reasoning_effort":"none"}' > $STATE/.recover-warmup-a &
+  sleep 2
+  b=$(_wu_req "$(python3 -I -c 'import json; print(json.dumps({"model": "kimi-k3.1-pro", "max_tokens": 8, "temperature": 0,
+    "reasoning_effort": "none", "messages": [{"role": "user", "content": "The harbour log lists tides, ferries and boats. " * 60
+    + "How many times is the word ferries in the text above? Answer with a number."}]}))')")
+  wait
+  a=$(cat $STATE/.recover-warmup-a 2>/dev/null); rm -f $STATE/.recover-warmup-a
+  if [ "$a" != ok ] || [ "$b" != ok ]; then
+    log "RecoverSSM: the warm-up requests failed (decoding: ${a:-no answer}; prompt beside it: ${b:-no answer}); the server is left running for its log"
+    return 1
+  fi
+  log "RecoverSSM: warm-up requests answered in $(( $(date +%s) - t0 )) s (the commit kernels are compiled)"
+  _rl=$(docker logs $NAME 2>&1 | grep -aE "KDA RecoverSSM (verify and commit|verify records)" | head -2 | sed 's/^.*\] //' | tr '\n' ' ')
+  [ -n "$_rl" ] && log "$_rl"
+  return 0
+}
 up() {
   mkdir -p $STATE/{vllm,flashinfer,triton,dg,nv,torch_ext}
   SPEC_ARGS=()
@@ -127,6 +155,27 @@ up() {
   # SPEC_EXTRA: more fields for the speculative config, e.g. '"enable_adaptive_verification":true' (vLLM sizes each
   # step's verify block from the drafter's confidence and a measured cost curve)
   [ -n "${DRAFTS:-}" ] && SPEC_ARGS=(--speculative-config "{\"model\":\"/draft\",\"num_speculative_tokens\":$DRAFTS,\"method\":\"dspark\",\"draft_sample_method\":\"${DRAFT_SAMPLE:-probabilistic}\"${DRAFT_REJECT:+,\"rejection_sample_method\":\"$DRAFT_REJECT\"}${SPEC_EXTRA:+,$SPEC_EXTRA}}")
+  # KDA_RECOVER (since 1.7 on by default): vLLM's RecoverSSM path for the linear-attention (KDA) layers
+  # (--use-replayssm). A running conversation keeps one saved state instead of one per draft position: each decode
+  # step checks the drafts from that one state without saving a state per row, and after sampling one commit rebuilds
+  # the state for the accepted tokens. It needs drafts. Unset: on whenever the profile has drafts (every shipped
+  # profile does), off with one line otherwise. 1: on (the start stops if there are no drafts). 0 or empty: off, and
+  # the server starts exactly as 1.6 did.
+  RECOVER_ARGS=()
+  RECOVER_ON=0
+  case "${KDA_RECOVER-auto}" in
+    auto) if [ -n "${DRAFTS:-}" ]; then
+            RECOVER_ARGS=(--use-replayssm); RECOVER_ON=1
+            log "RecoverSSM: on (a running conversation keeps 1 saved state instead of $((DRAFTS + 1))); KDA_RECOVER=0 turns it off"
+          else
+            log "RecoverSSM: off: this profile runs without drafts, which RecoverSSM needs"
+          fi ;;
+    0|"") log "RecoverSSM: off (KDA_RECOVER=${KDA_RECOVER:-<empty>})" ;;
+    1) [ -n "${DRAFTS:-}" ] || { log "KDA_RECOVER=1 needs drafts: RecoverSSM rebuilds the saved state for the accepted draft tokens, and vLLM refuses it without them. Set DRAFTS=n (every shipped profile has drafts), or leave KDA_RECOVER unset."; return 1; }
+       RECOVER_ARGS=(--use-replayssm); RECOVER_ON=1
+       log "RecoverSSM: on (KDA_RECOVER=1; a running conversation keeps 1 saved state instead of $((DRAFTS + 1)))" ;;
+    *) log "KDA_RECOVER=$KDA_RECOVER: 0 turns RecoverSSM off, 1 on; unset leaves it on whenever there are drafts"; return 1 ;;
+  esac
   # HARNESS=1 (harness/sweep.sh): the KLD harness's forced-token logits processor and 64 log-probs per token; serving
   # runs leave both out
   HARNESS_ARGS=()
@@ -232,13 +281,14 @@ up() {
     --quantization ${QUANT:-fp8_per_block} ${QUANT_CONFIG:+--quantization-config "$QUANT_CONFIG"} --kv-cache-dtype ${KV_DTYPE:-fp8} \
     --gpu-memory-utilization ${GPU_UTIL:-0.92} ${KV_BYTES:+--kv-cache-memory-bytes $KV_BYTES} \
     --max-model-len $MAXLEN --max-num-seqs ${MAX_SEQS:-4} --max-num-batched-tokens ${MAX_BATCHED:-2048} \
-    --disable-flashinfer-autotune ${EAGER:+--enforce-eager} "${SPEC_ARGS[@]}" ${PREFIX_UNIT:+--prefix-match-unit $PREFIX_UNIT} \
+    --disable-flashinfer-autotune ${EAGER:+--enforce-eager} "${SPEC_ARGS[@]}" "${RECOVER_ARGS[@]}" ${PREFIX_UNIT:+--prefix-match-unit $PREFIX_UNIT} \
     "${KV_ARGS[@]}" \
     "${HARNESS_ARGS[@]}" "${GEN_ARGS[@]}" \
     --tool-call-parser kimi_k3 --reasoning-parser kimi_k3 --enable-auto-tool-choice \
     --host ${HOST:-127.0.0.1} --port $PORT ${SERVE_EXTRA:+"$SERVE_EXTRA_FLAG"} ${SERVE_EXTRA:+"$SERVE_EXTRA"} >/dev/null || return 1
   for i in $(seq 1 360); do
     if [ "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:$PORT/health)" = 200 ]; then
+      if [ "$RECOVER_ON" = 1 ]; then recover_warmup || return 1; fi
       log "ready on :$PORT after $((i * 10)) s"
       if [ -n "${K31_KV_HOST:-}" ]; then     # what the store got (the engine's own line)
         _kvl=$(docker logs $NAME 2>&1 | grep -aE "K31_KV_HOST (KV store in host memory|the KV store in host memory is off)" | tail -1)
