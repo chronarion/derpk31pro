@@ -5,15 +5,18 @@ answered right (average of three runs; Moonshot reports 94.2%, 186.5 of 198), at
 conversation and 111 for four at once, reading prompts at 3,200 to 4,100 tokens per second. A `fast` profile trades
 some of that closeness for over 100 tokens per second.
 
-**New in 1.6:** a conversation you come back to starts answering in a few seconds instead of being read again from
-its first token. GPU memory holds the context of only about two long conversations; the engine now also keeps the
-context of recent conversations in CPU memory and copies a returning one back. A returning 64K-token conversation got
-its first token after 3.73 s (read again: 16.3 s), a 240K one after 1.96 s (58.5 s); in a replay of three agent sessions
-the slowest turns (95th percentile) waited 4.9 s instead of 12.3 s, with 202K prompt tokens read again instead of 354K.
-Decoding is as fast as in 1.5. The copies are exact: a conversation continues as if it had stayed in GPU memory. It uses
-CPU memory the engine does not need, sized at start-up: 44 GiB on a DGX Station with the `default` profile, less on a
-host with less room, and off when there is too little to be useful. `KV_HOST_GB=0` in `config.env` turns it off (see
-[Conversations that come back](#conversations-that-come-back)). Upgrading: pull; nothing to download or build.
+**New in 1.7:** several long conversations now run at once, without one waiting for another or cutting it off.
+Kimi's linear-attention layers carry a running state for each conversation, and with drafts the engine kept five
+copies of it, one per guessed token, in GPU memory. It now keeps one and rebuilds it for the tokens that were accepted
+(vLLM's RecoverSSM). That gives four of GPU memory's 26 blocks of 16,384 tokens back for every conversation in flight:
+four conversations with 60K-token prompts now answer together, three of 48.5K no longer push one out, and a 255K-token
+conversation leaves room for a second one of 60K. A short conversation holds 2 of the 26 blocks instead of 6. The cost
+is decoding 1 to 3% slower (engine steps per second, `default`, 1.6 and 1.7 in the same hour: 0.987 / 0.969 / 0.993 of
+1.6 at 1 / 2 / 4 conversations); prompts read as fast as before, and answers stay as close to the official model (KLD
+0.979 of 1.6's). Outputs are not bit for bit 1.6's: the rebuilt state adds the same terms in another order, a
+difference at float32 rounding. It is on in every profile, and `KDA_RECOVER=0` in `config.env` turns it off (see [Room
+for several long conversations](#room-for-several-long-conversations)). Upgrading: pull; nothing to download or build.
+The first start compiles the new kernels, about 10 seconds.
 
 Notes on earlier versions are in the [release notes](https://github.com/chronarion/derpk31pro/releases).
 
@@ -262,6 +265,56 @@ those of the split; it brought four conversations of `default` from 94 to 111 to
 The closer `default` and `nortx` profiles came out of the same work: with four conversations measured properly,
 staging more of each token's picks (ranks 0-7 instead of 0-3) and better average outputs paid for themselves in
 GPQA, at about 76 tokens/s for one conversation instead of about 103.
+
+### Room for several long conversations
+
+Kimi K3.1's linear-attention (KDA) layers carry a state from token to token instead of keeping every token's keys and
+values. With drafts, each decode step checks five tokens at once: the next one and the drafter's four guesses. Up to
+1.6 the engine saved the state after each of the five, in five blocks of GPU memory per conversation, so that the next
+step could start from whichever guess was the last one accepted. Since 1.7 it saves one: the step checks the guesses
+from that one state without saving any, and once the step is sampled one pass rebuilds the state for the accepted
+tokens (vLLM's RecoverSSM path). Each conversation in flight gives back four of the 26 blocks of 16,384 tokens that
+hold conversations' context in GPU memory.
+
+| Sent together (`default`; each answers 2,000-2,500 tokens) | 1.6 | 1.7 |
+|---|---|---|
+| 4 conversations with 60K-token prompts | three answer, the fourth waits or one is restarted | all four answer together, none restarted |
+| 3 conversations with 48.5K-token prompts | one is restarted (its prompt read again) | all three together, none restarted |
+| one 255K-token conversation and one of 60K | one after the other | both at once |
+| one short conversation holds | 6 of the 26 blocks | 2 |
+
+In vLLM's own start-up figures, GPU memory now holds 372,520 tokens of context, 1.42 conversations of the full 262,144
+at once, against 307,734 and 1.17 in 1.6. In a simulation of the engine's scheduler, the context four conversations
+can hold together grows from 98K tokens to 360K, and a GPQA-like load of 198 questions, four at a time, stops
+restarting answers (19 to 25 restarts per run with 1.6, none with 1.7).
+
+The cost is a little more work in every decode step: the check and the rebuild are separate launches where 1.6 had
+one. Decoding is 1 to 3% slower in engine steps per second, 1.6 and 1.7 in the same hour, two runs each: 0.987 / 0.969
+/ 0.993 of 1.6 at 1 / 2 / 4 conversations with `default`, 0.986 / 0.969 / 0.970 with `fast`. Tokens per second move
+with the drafter's hits from run to run on top of that. Reading prompts is unchanged (0.999 to 1.009 of 1.6).
+
+The rebuilt state is the same sum as the five saved ones, added in another order, so it differs from 1.6's at float32
+rounding (about 1e-7 of its size) and outputs are not bit for bit those of 1.6. On the KLD screen (32 cuts, decode
+rows), 1.7 reads 0.0814 against 1.6's 0.0831 (0.979), with 14 of the 32 cuts above 1.6's and 14 below; on the rows of
+1,024-token prompts, 0.978. vLLM's kernels were checked against each other and against float64 on the GB300 (the
+rebuilt state within 1e-7 of float64), and in a server running the KLD screen and the room cells for 111,330 steps
+the rebuilt states matched the five-copy kernel's to within float32 rounding.
+
+<details>
+<summary>Settings (<code>engine/k31.sh</code>; the check: <code>engine/k31_engine/ssmcheck.py</code>)</summary>
+
+| setting | 1.7 | what it does |
+|---|---|---|
+| `KDA_RECOVER` | on | unset: on whenever the profile has drafts (every shipped profile does), off with one line without them; `0` or empty: off, the server starts exactly as 1.6 did; `1`: on, and the start stops if there are no drafts |
+| `K31_SSM_CHECK` | 0 | a test switch, for test servers only: for three layers, the engine also runs the five-copy kernel beside the new one and compares the rebuilt states, the boundary states and the outputs; a `K31 SSMCHECK` line every 500 steps (`verdict=OK`, `BAD`, or `NOT-RUNNING` when it could not set itself up). It costs about 0.4 GiB of GPU memory and some speed |
+| `K31_SSM_CHECK_LAYERS` | 0,46,90 | the layers it checks |
+| `K31_SSM_CHECK_EVERY` | 500 | steps between its lines |
+
+Before reporting ready, a server with RecoverSSM on sends itself two short requests (one answering while a ~600-token
+prompt is read beside it), so that its new kernels are compiled before the first real request; on the first start
+that takes about 10 seconds, later starts reuse the compiled kernels.
+
+</details>
 
 ### Conversations that come back
 
@@ -725,6 +778,8 @@ derpk31pro builds on:
 - [ebfio](https://github.com/ebfio), whose bug report and measurements (issue #1) found the start-up race with the drive
   reads and the engine's dependence on the host's read-ahead settings.
 - vLLM's CPU offload connector (`SimpleCPUOffloadConnector`), which keeps conversations' context in CPU memory (1.6).
+- vLLM's RecoverSSM path for Kimi's linear-attention layers (`--use-replayssm`), which keeps one saved state per
+  conversation (1.7).
 
 Papers behind what ships:
 
@@ -746,6 +801,12 @@ Papers behind what ships:
 - Why a short kernel waits behind one that fills every processor (a kernel's blocks start only when a processor has
   room for all of their threads): Qiang et al., [Understanding GPU Megakernels: Why Residency Can
   Mislead](https://arxiv.org/abs/2611.00495).
+- Keeping one state per conversation and replaying the accepted guesses into it (1.7): Wu et al., [Snakes and
+  Ladders: Accelerating SSM Inference with Speculative Decoding](https://proceedings.mlr.press/v262/wu24a.html) (PMLR
+  262); Wang et al., [The Mamba in the Llama: Distilling and Accelerating Hybrid
+  Models](https://arxiv.org/abs/2408.15237); Liou et al., [ReplaySSM: Cache SSM Inputs, Not
+  State](https://arxiv.org/abs/2610.13778), whose name vLLM's option carries; and the model's report, Kimi Team,
+  [Kimi K3: Open Frontier Intelligence](https://arxiv.org/abs/2607.24653).
 
 Related work on keeping a conversation's context between its turns, found after the store was built (not used for
 it): Gao et al., [Cost-Efficient Large Language Model Serving for Multi-turn Conversations with
