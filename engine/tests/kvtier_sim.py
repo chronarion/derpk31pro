@@ -23,6 +23,16 @@ Modes:
                      worker keeps its own token state and per-step block tables
   --drafts K         speculative decoding with K drafts per step (DSpark-like: no EAGLE block drop), each draft right
                      with probability --accept; rejected drafts leave their KV and states behind, as on the GPU
+  --recover          with --drafts: vLLM's RecoverSSM option (--use-replayssm on a KDA model with drafts,
+                     MambaSpec.num_speculative_blocks = 0). A decode step leaves its checkpoint (one state column)
+                     unchanged during the forward; after sampling, the commit folds the accepted tokens into the column
+                     of the block that holds the last accepted token, and when they reach or cross a 16,384 boundary
+                     it also writes the state at the boundary into that boundary's column
+                     (models/kimi_k3/nvidia/ops/recoverssm.py _prepare_commit_plan_kernel / _commit_kda_state_kernel;
+                     v1/worker/gpu/model_states/recoverssm.py)
+Capacity scenarios (with and without --recover): cap (N requests decoding together, each with its own prompt), gpqa (a
+GPQA-like load), blocks (what one request holds, phase by phase); --expect-running / --expect-preempt / --expect-state
+turn their numbers into pass conditions.
 
   python3 kvtier_sim.py <scenario> [options]   (in the kimi-k31 image, no GPU: tests/test_kvtier_sim.sh)
 """
@@ -157,8 +167,11 @@ class Sim:
 
     def __init__(self, gpu_blocks=27, host_gib=48.0, spec_blocks=4, max_seqs=4, chunk=8192, async_sched=False,
                  copy_delay=0, connector=True, lazy=False, retention=0, verbose=False, ckpt=True, inflight=1,
-                 drafts=0, accept=0.7, seed=0):
+                 drafts=0, accept=0.7, seed=0, recover=False):
         self.verbose = verbose
+        self.recover = recover
+        if recover:
+            spec_blocks = 0
         self.copy_delay = copy_delay
         self.inflight = inflight
         self.drafts = drafts
@@ -221,7 +234,7 @@ class Sim:
         self.step_no = 0
         self.stat = dict(store_blocks=0, load_blocks=0, cow=0, steps=0, preempt=0, checks=0, ext_hits=0,
                          ext_tokens=0, local_tokens=0, computed=0, precopy=0, aligned_saves=0, drafts=0,
-                         accepted=0, decode_steps=0)
+                         accepted=0, decode_steps=0, commits=0, boundary_commits=0, commit_old_block=0)
         self.null_id = self.km.block_pool.null_block.block_id
         mm = self.km.coordinator.single_type_managers
         self.fa_mgr, self.mb_mgr = mm[0], mm[1]
@@ -229,7 +242,7 @@ class Sim:
         log(f"sim: gpu_blocks={gpu_blocks} (usable {gpu_blocks - 1}) host_blocks={self.ncpu} "
             f"({self.ncpu * BPB / 2 ** 30:.1f} GiB at {BPB / 2 ** 20:.1f} MiB per block) spec_blocks={spec_blocks} "
             f"max_seqs={max_seqs} chunk={chunk} async={async_sched} inflight={inflight} drafts={drafts} "
-            f"accept={accept} copy_delay={copy_delay} connector={connector} lazy={lazy} "
+            f"accept={accept} recover={recover} copy_delay={copy_delay} connector={connector} lazy={lazy} "
             f"block_free_deferred={self.s.defer_block_free} partial_hits={self.km.coordinator.enable_partial_hash_hits}"
             f" ckpt_blocks={self.s.mamba_has_prefill_checkpoint_blocks}")
 
@@ -422,7 +435,9 @@ class Sim:
                 if k // B >= len(fa) or fa[k // B] == self.null_id:
                     self._fail(f"{rid}: writes into a null or missing attention block {k // B}")
                 self.gpu[fa[k // B], lo - k: hi - k] = vals[lo - a: hi - a]
-            if decode:
+            if decode and self.recover:
+                pass                                        # RecoverSSM verify: the checkpoint is left unchanged
+            elif decode:
                 for i in range(n):                          # the state after each token, consecutive columns
                     sb = self._col(rid, mb, w.state_idx + i, f"state after draft position {i}")
                     self.gpu[sb, 0] = vals[i]
@@ -453,9 +468,33 @@ class Sim:
             sampled.append(out)
             # after the step (align): the accepted count; the state at a block-aligned position the accepted tokens
             # reached is saved into that block's column
-            w.num_acc = max(len(out), 1)
-            running = new_comp - w.num_acc + 1
-            aligned = new_comp // B * B
+            if decode and self.recover:
+                # RecoverSSM commit (after sampling): c accepted inputs folded into the checkpoint
+                c = len(out)
+                src = self._col(rid, mb, w.state_idx, "commit source (the checkpoint)")
+                if a > 0 and (int(self.gpu[src, 0]) != int(ch[a - 1]) or int(self.gpu[src, 1]) != a):
+                    self._fail(f"{rid}: the checkpoint changed during the verify (gpu block {src} holds the state "
+                               f"after {int(self.gpu[src, 1])} tokens, expected {a})")
+                nb = (a // B + 1) * B
+                if a + c >= nb:                             # the accepted tokens reach or cross the boundary
+                    bb = self._col(rid, mb, nb // B - 1, "boundary state destination")
+                    self.gpu[bb, 0] = vals[nb - a - 1]
+                    self.gpu[bb, 1] = nb
+                    st["boundary_commits"] += 1
+                fcol = (a + c - 1) // B
+                fb = self._col(rid, mb, fcol, "commit destination")
+                if fcol != w.state_idx:                     # drafts crossed, accepted tokens did not:
+                    st["commit_old_block"] += 1             # back to the old column
+                self.gpu[fb, 0] = vals[c - 1]
+                self.gpu[fb, 1] = a + c
+                w.state_idx = fcol
+                w.num_acc = 1
+                st["commits"] += 1
+                running = aligned = 0
+            else:
+                w.num_acc = max(len(out), 1)
+                running = new_comp - w.num_acc + 1
+                aligned = new_comp // B * B
             if aligned and aligned >= running:
                 bias, dest = aligned - running, aligned // B - 1
                 if w.state_idx == dest:
@@ -607,7 +646,7 @@ def show(tag, d, sim):
 
 def mk(a, **kw):
     return Sim(host_gib=a.host_gib, copy_delay=a.copy_delay, async_sched=a.async_sched, verbose=a.verbose,
-               inflight=a.inflight, drafts=a.drafts, accept=a.accept, seed=a.seed, **kw)
+               inflight=a.inflight, drafts=a.drafts, accept=a.accept, seed=a.seed, recover=a.recover, **kw)
 
 
 # ---- scenarios ---------------------------------------------------------------------------------------------------
@@ -887,8 +926,171 @@ def sc_spec(a):
     return sim
 
 
-SC = {"share": sc_share, "churn": sc_churn, "basic": sc_basic, "salt": sc_salt, "full": sc_full,
-      "preempt": sc_preempt, "edge": sc_edge, "max": sc_max, "soak": sc_soak, "spec": sc_spec, "tail": sc_tail}
+
+
+# ---- capacity with and without per-draft state blocks (--recover) --------------------------------------------------
+def held(sim, rid):
+    """(attention blocks, state blocks) a request's tables hold now (null entries left out)."""
+    try:
+        ids = sim.km.get_block_ids(rid)
+    except Exception:                                  # noqa: BLE001
+        return (0, 0)
+    return tuple(sum(1 for b in g if b != sim.null_id) for g in ids)
+
+
+def pool(sim):
+    """(blocks in use by requests, cached and reusable, free and empty) of the usable GPU blocks."""
+    bp = sim.km.block_pool
+    usable = sim.gpu.shape[0] - 1
+    free = bp.get_num_free_blocks()
+    cached_free = sum(1 for b in bp.blocks if b.block_hash is not None and b.ref_cnt == 0 and not b.is_null)
+    return usable - free, cached_free, free - cached_free
+
+
+def meets(value, spec):
+    """spec "4", "<=3" or ">=1" against an integer"""
+    spec = spec.strip()
+    if spec.startswith("<="):
+        return value <= int(spec[2:])
+    if spec.startswith(">="):
+        return value >= int(spec[2:])
+    return value == int(spec)
+
+
+def expect(a, running=None, preempt=None, state=None):
+    """--expect-running / --expect-preempt / --expect-state as pass conditions"""
+    if a.expect_running and running is not None:
+        assert meets(running, a.expect_running), f"peak running {running}, expected {a.expect_running}"
+    if a.expect_preempt and preempt is not None:
+        assert meets(preempt, a.expect_preempt), f"preemptions {preempt}, expected {a.expect_preempt}"
+    if a.expect_state and state is not None:
+        want = sorted(int(v) for v in a.expect_state.split(","))
+        assert sorted(state) == want, f"state blocks held while decoding {sorted(state)}, expected {want}"
+
+
+def sc_blocks(a):
+    """What one request holds, phase by phase: prompt reading, the first decode steps, decoding across 16,384
+    boundaries, after it finishes (what stays cached)."""
+    sim = mk(a, connector=not a.no_connector, gpu_blocks=a.gpu_blocks)
+    r = sim.add("Q", toks(11, a.prompt), max_tokens=a.gen)
+    last, rows, peak = None, [], (0, 0)
+    while sim.busy():
+        sim.step()
+        if "Q" not in sim.s.requests:
+            break
+        h = held(sim, "Q")
+        peak = (max(peak[0], h[0]), max(peak[1], h[1]))
+        phase = "prompt" if r.num_computed_tokens < a.prompt - 1 else "decode"
+        key = (phase, h)
+        if key != last:
+            rows.append((sim.step_no, phase, r.num_computed_tokens, h, pool(sim)))
+            last = key
+    for step, phase, comp, h, pl in rows[:60]:
+        log(f"  step {step:6d} {phase:6s} computed {comp:7d}: attention {h[0]:2d} state {h[1]} | pool in use "
+            f"{pl[0]:2d} "
+            f"cached {pl[1]:2d} empty {pl[2]:2d}")
+    dec = [h for _, ph, _, h, _ in rows if ph == "decode"]
+    steady = collections.Counter(h[1] for h in dec)
+    log(f"BLOCKS: prompt {a.prompt} gen {a.gen} drafts {a.drafts} recover {a.recover}: state blocks while decoding "
+        f"{dict(steady)} (distinct holdings), peak attention {peak[0]} state {peak[1]}; after the request: pool "
+        f"in use / cached / empty = {pool(sim)}")
+    log("stats", sim.stat)
+    expect(a, state=set(steady))
+    return sim
+
+
+def sc_cap(a):
+    """N requests with prompts of a.prompt tokens (each its own text) decoding a.gen tokens together."""
+    sim = mk(a, connector=not a.no_connector, gpu_blocks=a.gpu_blocks)
+    plist = [int(v) for v in a.plist.split(",") if v] if a.plist else [a.prompt + 64 * i + 7 for i in range(a.n)]
+    n = len(plist)
+    for i in range(n):
+        sim.add(f"R{i}", toks(50 + i, plist[i]), max_tokens=a.gen)
+        for _ in range(a.stagger):
+            if sim.busy():
+                sim.step()
+    peak_run = peak_use = 0
+    run_steps = collections.Counter()
+    first_tok, t_all = {}, None
+    c0 = sim.stat["computed"]
+    while sim.busy():
+        sim.step()
+        nr = len(sim.s.running)
+        peak_run = max(peak_run, nr)
+        run_steps[nr] += 1
+        peak_use = max(peak_use, pool(sim)[0])
+        for i in range(n):
+            rq = sim.reqs[f"R{i}"]
+            if f"R{i}" not in first_tok and rq.num_tokens > rq.num_prompt_tokens:
+                first_tok[f"R{i}"] = sim.step_no
+        if t_all is None and len(first_tok) == n:
+            t_all = sim.step_no
+    need = sum(sim.info[f"R{i}"]["prompt"] + a.gen for i in range(n))
+    comp = sim.stat["computed"] - c0
+    pre = [sim.info[f"R{i}"].get("preempt", 0) for i in range(n)]
+    for i in range(n):
+        d = sim.info[f"R{i}"]
+        assert d.get("tokens") == d["prompt"] + a.gen, f"R{i} did not finish with all its tokens"
+    acc = sim.stat["accepted"] / max(sim.stat["drafts"], 1)
+    log(f"CAP n={n} prompt={a.plist or a.prompt} gen={a.gen} drafts={a.drafts} recover={a.recover} "
+        f"blocks={a.gpu_blocks - 1}: "
+        f"peak running {peak_run}, preemptions {sum(pre)} {pre}, steps {sim.stat['steps']} "
+        f"(by running count {dict(sorted(run_steps.items()))}), all {n} decoding by step {t_all}, "
+        f"first tokens at {sorted(first_tok.values())}, forward rows {comp} for {need} tokens "
+        f"(x{comp / need:.3f}), host loads {sim.stat['ext_hits']} ({sim.stat['ext_tokens']} tokens), peak blocks in "
+        f"use {peak_use}, drafts accepted {acc:.2f}, commits {sim.stat['commits']} "
+        f"(boundary {sim.stat['boundary_commits']}, "
+        f"to the old block {sim.stat['commit_old_block']})")
+    log("stats", sim.stat)
+    expect(a, running=peak_run, preempt=sum(pre))
+    return sim
+
+
+def sc_gpqa(a):
+    """A GPQA-like load: a.reqs questions, a.conc in flight (a new one starts when one finishes), short prompts,
+    output lengths log-normal with the measured median and 90th percentile."""
+    import math
+    sim = mk(a, connector=not a.no_connector, gpu_blocks=a.gpu_blocks)
+    rnd = random.Random(a.seed)
+    sigma = math.log(a.p90 / a.med) / 1.2815515655446004
+    lens = [max(16, min(a.cap_out, int(rnd.lognormvariate(math.log(a.med), sigma)))) for _ in range(a.reqs)]
+    prompts = [int(a.qprompt * rnd.uniform(0.7, 1.3)) for _ in range(a.reqs)]
+    live, nxt, done = set(), 0, 0
+    peak_run = peak_use = 0
+    run_steps = collections.Counter()
+    c0 = sim.stat["computed"]
+    while nxt < a.reqs or sim.busy():
+        while nxt < a.reqs and len(live) < a.conc:
+            sim.add(f"q{nxt}", toks(9000 + nxt, prompts[nxt]), max_tokens=lens[nxt])
+            live.add(f"q{nxt}")
+            nxt += 1
+        sim.step()
+        nr = len(sim.s.running)
+        peak_run = max(peak_run, nr)
+        run_steps[nr] += 1
+        peak_use = max(peak_use, pool(sim)[0])
+        for rid in list(live):
+            if rid in sim.done:
+                live.discard(rid)
+                done += 1
+    pre = [sim.info[f"q{i}"].get("preempt", 0) for i in range(a.reqs)]
+    need = sum(prompts) + sum(lens)
+    comp = sim.stat["computed"] - c0
+    srt = sorted(lens)
+    log(f"GPQA reqs={a.reqs} conc={a.conc} drafts={a.drafts} recover={a.recover} seed={a.seed}: output tokens median "
+        f"{srt[len(srt) // 2]}, p90 {srt[int(len(srt) * 0.9)]}, max {srt[-1]}, over 16,384: "
+        f"{sum(1 for x in lens if x > B)}, over 32,768: {sum(1 for x in lens if x > 2 * B)}; preemptions {sum(pre)} "
+        f"(requests preempted {sum(1 for x in pre if x)}, most {max(pre)}), peak running {peak_run}, steps by running "
+        f"count {dict(sorted(run_steps.items()))}, forward rows {comp} for {need} tokens (x{comp / need:.3f}), peak "
+        f"blocks in use {peak_use}, host loads {sim.stat['ext_hits']} ({sim.stat['ext_tokens']} tokens)")
+    log("stats", sim.stat)
+    expect(a, running=peak_run, preempt=sum(pre))
+    return sim
+
+
+SC = {"blocks": sc_blocks, "cap": sc_cap, "gpqa": sc_gpqa, "share": sc_share, "churn": sc_churn, "basic": sc_basic,
+      "salt": sc_salt, "full": sc_full, "preempt": sc_preempt, "edge": sc_edge, "max": sc_max, "soak": sc_soak,
+      "spec": sc_spec, "tail": sc_tail}
 
 kvtier = None
 
@@ -956,7 +1158,22 @@ if __name__ == "__main__":
     ap.add_argument("--expect-return", action="store_true", help="churn: A must come back from the host store")
     ap.add_argument("--turns", type=int, default=40)
     ap.add_argument("--retention", type=int, default=0, help="prefix_cache_retention_interval (0 = the default)")
+    ap.add_argument("--recover", action="store_true", help="RecoverSSM: one state block, the commit after sampling")
+    ap.add_argument("--n", type=int, default=4, help="cap: requests decoding together")
+    ap.add_argument("--stagger", type=int, default=0, help="cap: steps between request arrivals")
+    ap.add_argument("--plist", default="", help="cap: prompt lengths, one per request (instead of --n / --prompt)")
+    ap.add_argument("--gpu-blocks", type=int, default=27)
+    ap.add_argument("--reqs", type=int, default=198, help="gpqa: requests")
+    ap.add_argument("--med", type=float, default=1785.0, help="gpqa: median output tokens")
+    ap.add_argument("--p90", type=float, default=12445.0, help="gpqa: 90th percentile of output tokens")
+    ap.add_argument("--cap-out", type=int, default=120000, help="gpqa: largest output")
+    ap.add_argument("--qprompt", type=int, default=450, help="gpqa: prompt tokens (+- 30%%)")
+    ap.add_argument("--expect-running", default="", help='cap / gpqa: peak running requests, e.g. "4" or "<=3"')
+    ap.add_argument("--expect-preempt", default="", help='cap / gpqa: preemptions in all, e.g. "0" or ">=1"')
+    ap.add_argument("--expect-state", default="", help='blocks: state blocks held while decoding, e.g. "1,2"')
     a = ap.parse_args()
+    if a.recover and not a.drafts:
+        ap.error("--recover needs --drafts (vLLM refuses --use-replayssm without drafts)")
     import vllm.v1.simple_kv_offload.manager as _m
     _ORIG_TAIL[0] = _m.SimpleCPUOffloadScheduler._find_fa_partial_tail_source
     if not a.stock:
