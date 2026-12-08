@@ -61,7 +61,7 @@ MegaMoE, the expert kernel from DeepGEMM, which computes a whole expert layer in
 |---|---|---|---|
 | `default` (GB300 + RTX PRO 6000) | 82.1 / 110.5 / 136.7 tokens/s (1.5) | 3,833 / 4,019 tokens/s (1.5) | 186.3 (runs: 186, 185, 188; 1.0) |
 | `nortx` (GB300 alone) | 72.0 / 86.4 / 108.9 tokens/s (1.3) | 3,822 / 4,100 tokens/s (1.3) | 183 (one run of 1.1; 1.0: 187.0, runs 188, 186); 1.2: 3 of 3 long-reasoning spot checks |
-| `fast` (GB300 + RTX PRO 6000) | 102.2 / 158.0 / 209.8 tokens/s (1.5) | 3,821 / 4,049 tokens/s (1.5) | not measured |
+| `fast` (GB300 + RTX PRO 6000) | 102.2 / 158.0 / 209.8 tokens/s (1.5) | 3,821 / 4,049 tokens/s (1.5) | 188 (one run of 1.5) |
 | `fast-nortx` (GB300 alone) | 88.3 / not measured / not measured (before 1.4) | 2,246 / 2,215 tokens/s (before 1.4) | not measured |
 
 Every profile serves up to four conversations of up to 262,144 tokens each (a 260,000-token prompt reads at over
@@ -81,7 +81,8 @@ with the settings `fast` had before).
   / 209.8 tokens/s at 1 / 2 / 4 conversations (1.4: 106.8 / 141.2 / 183.0; 42.31 engine steps per
   second with one conversation, 1.4: 42.44), prompts 3,821 / 4,049 tokens/s at 32K / 128K (1.4: 3,906
   / 4,080). `default`, one run on 1.5: decode 82.1 / 110.5 / 136.7 tokens/s at 1 / 2 / 4 conversations (1.3:
-  74.6 / 94.0 / 110.6), prompts 3,833 / 4,019 tokens/s at 32K / 128K (1.3: 3,231 / 3,709).
+  74.6 / 94.0 / 110.6), prompts 3,833 / 4,019 tokens/s at 32K / 128K (1.3: 3,231 / 3,709). `fast` on GPQA Diamond,
+  one run of 1.5: 188 of 198 (no answer ran out of room; half the answers took under 1,785 tokens).
 - **What 1.4 re-measured:** `fast` against 1.3 on lil-bench in the same hour, one run each: decode 101.9 /
   139.3 / 181.4 tokens/s at 1 / 2 / 4 conversations (1.3: 105.4 / 141.8 / 175.7; 42.00 engine steps per
   second against 41.38 for one conversation), prompts 3,775 / 3,990 tokens/s at 32K / 128K (1.3: 2,246 /
