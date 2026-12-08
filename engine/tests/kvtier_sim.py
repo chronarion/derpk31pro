@@ -907,6 +907,7 @@ def install(a):
     kt.MIN_STORE = kt.MIN_STORE if a.min_store is None else a.min_store
     kt.MIN_HIT = kt.MIN_HIT if a.min_hit is None else a.min_hit
     kt.DEMOTE = not a.no_demote
+    kt.AUTO = a.auto
     kt.LOG_EVERY = 1e9
     if a.audit:
         kt._AUDIT[0] = kt.Audit()
@@ -950,6 +951,8 @@ if __name__ == "__main__":
     ap.add_argument("--no-tail-fix", action="store_true")
     ap.add_argument("--no-demote", action="store_true")
     ap.add_argument("--audit", action="store_true")
+    ap.add_argument("--auto", action="store_true", help="automatic mode (K31_KV_HOST_AUTO): a 1-block store is off")
+    ap.add_argument("--expect-off", action="store_true", help="nothing may be stored or loaded")
     ap.add_argument("--expect-return", action="store_true", help="churn: A must come back from the host store")
     ap.add_argument("--turns", type=int, default=40)
     ap.add_argument("--retention", type=int, default=0, help="prefix_cache_retention_interval (0 = the default)")
@@ -963,6 +966,9 @@ if __name__ == "__main__":
         SC[a.scenario](a)
         if kvtier is not None:
             log("kvtier", kvtier.STATS)
+            if a.expect_off:
+                assert kvtier.STATS["store_blocks"] == 0 and kvtier.STATS["load_blocks"] == 0, "the store was used"
+                log("off: nothing stored or loaded")
             if a.audit:
                 assert kvtier.STATS["audit_cross"] == 0, "audit: a block written under another variant"
                 assert kvtier.STATS["audit_untagged"] == 0, "audit: untagged blocks"

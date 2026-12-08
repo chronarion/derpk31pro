@@ -55,13 +55,14 @@ PORT=${PORT:-8113}
 NAME=${NAME:-derpk31pro}
 MAXLEN=${MAXLEN:-65536}
 log() { echo "[k31 $(date +%T)] $*"; }
-# KV_HOST_GB=N (off by default; 0 or unset = off): a second level of the prefix cache in host memory, N GiB
-# (k31_engine/kvtier.py, vLLM's SimpleCPUOffloadConnector). Conversations that GPU memory no longer holds are copied
-# back from it instead of being read again from their first token. It is memory beside the
-# engine's own: the container's limit (MEM_LIMIT) grows by N, and the engine stops at start-up with a plain message if
-# the host cannot hold the store with 20 GiB to spare (K31_KV_HOST_RESERVE_GB). The store moves blocks of 16,384
-# tokens (585.5 MiB with the profiles' drafter); one of ~17 GiB or less holds little that GPU memory does not hold
-# already. A restart empties it.
+# KV_HOST_GB (since 1.6 on by default): a second level of the prefix cache in host memory (k31_engine/kvtier.py, vLLM's
+# SimpleCPUOffloadConnector). Conversations that GPU memory no longer holds are copied back from it instead of being
+# read again from their first token. Unset: sized automatically at start-up, after the model has loaded, to the most
+# that leaves 20 GiB of host memory available (K31_KV_HOST_RESERVE_GB) and fits the engine's memory limit, up to 44 GiB
+# (K31_KV_HOST_AUTO_GB); under 20 GiB (K31_KV_HOST_MIN_GB) it stays off. The limit (MEM_LIMIT) grows by at most that
+# much, and never past the host's memory. KV_HOST_GB=N: exactly N GiB (the start stops with a plain message if it
+# does not fit). KV_HOST_GB=0 or empty: off. The store moves blocks of 16,384 tokens (585.7 MiB with the profiles'
+# drafter). A restart empties it.
 MEMINFO=${MEMINFO:-/proc/meminfo}        # (tests point it at a file of their own)
 mem_bytes() {    # a docker memory size (420g, 512m, 1t, bytes) in bytes; nothing if it is not one
   local v=${1,,} n u
@@ -157,21 +158,44 @@ up() {
   fi
   KV_ARGS=()
   ENGINE_MEM=${MEM_LIMIT:-}
-  case "${KV_HOST_GB:-0}" in
-    0|"") unset K31_KV_HOST K31_KV_HOST_GB ;;
-    *[!0-9]*) log "KV_HOST_GB=$KV_HOST_GB: give a whole number of GiB (0 or unset turns the store off)"; return 1 ;;
+  _total=$(meminfo_kb MemTotal); _total=$(( ${_total:-0} * 1024 ))
+  _lim=0
+  if [ -n "${MEM_LIMIT:-}" ]; then
+    _lim=$(mem_bytes "$MEM_LIMIT") || { log "MEM_LIMIT=$MEM_LIMIT: not a memory size (420g, 430000m, ...)"; return 1; }
+  fi
+  unset K31_KV_HOST K31_KV_HOST_GB K31_KV_HOST_AUTO
+  _kv=${KV_HOST_GB-auto}
+  case "$_kv" in
+    0|"") log "KV store in host memory: off (KV_HOST_GB=${_kv:-<empty>})" ;;
+    auto)
+      _cap=${K31_KV_HOST_AUTO_GB:-44}; _min=${K31_KV_HOST_MIN_GB:-20}
+      if [ $_lim -gt 0 ] && [ $_total -gt 0 ]; then
+        _room=$(( (_total - _lim) >> 30 )); [ $_room -lt 0 ] && _room=0
+        [ $_room -lt $_cap ] && _cap=$_room
+      fi
+      if [ $_cap -lt $_min ]; then
+        log "KV store in host memory: off. The engine's memory limit (MEM_LIMIT $MEM_LIMIT) leaves $_cap GiB of this host's $((_total >> 30)) GiB, under the $_min GiB a useful store needs. KV_HOST_GB=N sets a size."
+      else
+        KV_ARGS=(--kv-offloading-size $_cap --kv-offloading-backend native)
+        export K31_KV_HOST=1 K31_KV_HOST_GB=auto K31_KV_HOST_AUTO=1
+        if [ $_lim -gt 0 ]; then
+          _new=$(( _lim + (_cap << 30) ))
+          if [ $((_new % (1 << 30))) = 0 ]; then ENGINE_MEM=$((_new >> 30))g; else ENGINE_MEM=$_new; fi
+        fi
+        _ml=""; [ -n "$ENGINE_MEM" ] && _ml="; engine memory limit $MEM_LIMIT + $_cap GiB = $ENGINE_MEM"
+        log "KV store in host memory: automatic, up to $_cap GiB (sized after the model loads)$_ml"
+      fi ;;
+    *[!0-9]*) log "KV_HOST_GB=$KV_HOST_GB: give a whole number of GiB (0 turns the store off, unset sizes it automatically)"; return 1 ;;
     *)
-      KV_HOST_GB=$((10#$KV_HOST_GB))
+      KV_HOST_GB=$((10#$_kv))
       KV_ARGS=(--kv-offloading-size $KV_HOST_GB --kv-offloading-backend native)
       export K31_KV_HOST=1 K31_KV_HOST_GB=$KV_HOST_GB
-      _total=$(meminfo_kb MemTotal); _total=$(( ${_total:-0} * 1024 ))
-      if [ -n "${MEM_LIMIT:-}" ]; then
-        _lim=$(mem_bytes "$MEM_LIMIT") || { log "MEM_LIMIT=$MEM_LIMIT: not a memory size (420g, 430000m, ...)"; return 1; }
+      if [ $_lim -gt 0 ]; then
         _new=$(( _lim + (KV_HOST_GB << 30) ))
         if [ $((_new % (1 << 30))) = 0 ]; then ENGINE_MEM=$((_new >> 30))g; else ENGINE_MEM=$_new; fi
         if [ $_total -gt 0 ] && [ $_new -gt $_total ]; then
           _fit=$(( (_total - _lim) >> 30 ))
-          log "KV_HOST_GB=$KV_HOST_GB does not fit: the engine's memory limit would become $ENGINE_MEM (MEM_LIMIT $MEM_LIMIT + $KV_HOST_GB GiB), more than this host's $((_total >> 30)) GiB. MEM_LIMIT is the engine's memory without the store; $([ $_fit -gt 0 ] && echo "KV_HOST_GB=$_fit or less fits beside it" || echo "there is no room for a store beside it: KV_HOST_GB=0")."
+          log "KV_HOST_GB=$KV_HOST_GB does not fit: the engine's memory limit would become $ENGINE_MEM (MEM_LIMIT $MEM_LIMIT + $KV_HOST_GB GiB), more than this host's $((_total >> 30)) GiB. MEM_LIMIT is the engine's memory without the store; $([ $_fit -gt 0 ] && echo "KV_HOST_GB=$_fit or less fits beside it" || echo "there is no room for a store beside it: KV_HOST_GB=0"), or leave KV_HOST_GB unset to size it automatically."
           return 1
         fi
         log "KV store in host memory: KV_HOST_GB=$KV_HOST_GB; the engine's memory limit $MEM_LIMIT + $KV_HOST_GB GiB = $ENGINE_MEM"
@@ -216,9 +240,9 @@ up() {
   for i in $(seq 1 360); do
     if [ "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:$PORT/health)" = 200 ]; then
       log "ready on :$PORT after $((i * 10)) s"
-      if [ -z "${K31_KV_HOST:-}" ]; then     # the store is off: say what this host could give it
-        _av=$(meminfo_kb MemAvailable); _n=$(( (${_av:-0} >> 20) - 20 ))
-        [ $_n -ge 40 ] && log "this host could give a KV store in host memory $_n GiB (KV_HOST_GB=$_n; README: Conversations that come back)"
+      if [ -n "${K31_KV_HOST:-}" ]; then     # what the store got (the engine's own line)
+        _kvl=$(docker logs $NAME 2>&1 | grep -aE "K31_KV_HOST (KV store in host memory|the KV store in host memory is off)" | tail -1)
+        [ -n "$_kvl" ] && log "${_kvl#*K31_KV_HOST }"
       fi
       return 0
     fi

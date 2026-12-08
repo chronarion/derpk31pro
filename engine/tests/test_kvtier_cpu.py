@@ -2,6 +2,9 @@
 engine/tests/test_kvtier_sim.sh runs the scheduler side, this file the rest).
   memory   check_memory: fits / refused with the largest KV_HOST_GB that fits (host, container limit, both, nothing
            fits); cgroup_room from memory.max / memory.current / memory.stat (shared memory stays counted)
+  sizing   the automatic size over a grid of hosts (memory available after the model loaded, the container's room,
+           the size k31.sh offered): the most that fits, shrunk, or off under 20 GiB; the worker's wrapper sets the
+           block count before the pool is allocated (the count vLLM hands the scheduler) and pins one block when off
   config   vLLM's refusal of a KV connector beside expandable_segments:True, as the server meets it: the offloading
            flags through EngineArgs; refused without the exemption, accepted with it; the exemption leaves other
            connectors' refusal and other errors alone
@@ -23,7 +26,7 @@ from k31_engine import kvtier   # noqa: E402
 
 GIB = 1 << 30
 FAIL = []
-SECTIONS = sys.argv[1:] or ["memory", "config", "alloc", "layout", "digest"]
+SECTIONS = sys.argv[1:] or ["memory", "sizing", "config", "alloc", "layout", "digest"]
 
 
 def check(name, ok, detail=""):
@@ -72,6 +75,69 @@ if "memory" in SECTIONS:
     check("memory: no cgroup limit -> None", kvtier.cgroup_room(d) is None)
     m = kvtier.meminfo()
     check("memory: /proc/meminfo read in bytes", m.get("MemTotal", 0) > GIB and m.get("MemAvailable", 0) > 0)
+
+# ---------------------------------------------------------------------------------------------------------- sizing
+if "sizing" in SECTIONS:
+    BPB = 614_135_808                                    # the server's block (16,384 tokens)
+    cap = (44 << 30) // BPB                              # 76: what --kv-offloading-size 44 gives
+    G = lambda x: int(x * GIB)                           # noqa: E731
+    grid = [  # (name, MemAvailable, container (limit, room) or None, cap, blocks wanted)
+        ("the KVT boot (74.3 available, 96.0 room under 464)", 74.3, (G(464), G(96.0)), cap, cap),
+        ("other work holds 20 GiB more (54.3 available)", 54.3, (G(464), G(76.0)), cap, int(G(34.3) // BPB)),
+        ("38 GiB available: 18 left, under 20", 38.0, (G(464), G(60.0)), cap, 1),
+        ("the container is the limit (30 GiB of room)", 100.0, (G(450), G(30.0)), cap, int(G(26.0) // BPB)),
+        ("no container limit, 70 available", 70.0, None, cap, cap),
+        ("nortx-like: 34 offered, 52 available, 98 room", 52.0, (G(494), G(98.0)), (34 << 30) // BPB, int(G(32.0) // BPB)),
+        ("10 GiB available", 10.0, None, cap, 1),
+        ("exactly 20 GiB left (34 blocks = 19.45 GiB: under 20)", 40.0, None, cap, 1),
+        ("21 GiB left", 41.0, None, cap, int(G(21.0) // BPB)),
+    ]
+    for name, av, cg, c, want in grid:
+        n, why = kvtier.auto_blocks(c, BPB, mi={"MemAvailable": G(av)}, cg=cg)
+        ok = n == want and ((n == 1) == why.startswith("the KV store in host memory is off"))
+        check(f"sizing: {name}: {want} block(s)", ok, f"(got {n}: {why[:110]})")
+    # the worker's wrapper on a stand-in module: it sets the count before the pool is allocated
+    seen = {}
+
+    class W:
+        def __init__(self):
+            self.num_cpu_blocks = cap
+            self.kv_cache_config = None
+            self.gpu_kv_caches = None
+            self.device = None
+
+        def _init_cpu_mode(self, caches, bpb, device):
+            seen["blocks_at_alloc"] = self.num_cpu_blocks
+
+        def wait_for_save(self):
+            pass
+
+        def start_load_kv(self):
+            pass
+
+        def get_finished(self, ids):
+            return None, None
+    mod = types.SimpleNamespace(SimpleCPUOffloadWorker=W)
+    kvtier.patch_worker(mod)
+    saved = (kvtier.AUTO, kvtier.meminfo, kvtier.cgroup_room, kvtier._LOG)
+    lines = []
+    try:
+        kvtier.AUTO, kvtier._LOG = True, lines.append
+        for av, room, want in ((74.3, 96.0, cap), (54.3, 76.0, int(G(34.3) // BPB)), (30.0, 60.0, 1)):
+            kvtier.meminfo = lambda av=av: {"MemAvailable": G(av)}
+            kvtier.cgroup_room = lambda room=room: (G(464), G(room))
+            w = W()
+            w._init_cpu_mode({}, BPB, None)
+            check(f"sizing: the worker allocates {want} block(s) with {av} GiB available and reports the same count",
+                  seen.get("blocks_at_alloc") == want and w.num_cpu_blocks == want, f"({seen.get('blocks_at_alloc')}, "
+                  f"{w.num_cpu_blocks}; {[x[:90] for x in lines if 'KV store' in x][-1:]})")
+        kvtier.AUTO = False
+        kvtier.meminfo = lambda: {"MemAvailable": G(30.0)}
+        kvtier.cgroup_room = lambda: (G(464), G(60.0))
+        e = raises(lambda: W()._init_cpu_mode({}, BPB, None))
+        check("sizing: an explicit size that does not fit still stops the start", isinstance(e, RuntimeError), f"({e})")
+    finally:
+        kvtier.AUTO, kvtier.meminfo, kvtier.cgroup_room, kvtier._LOG = saved
 
 # ---------------------------------------------------------------------------------------------------------- config
 if "config" in SECTIONS:

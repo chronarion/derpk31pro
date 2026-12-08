@@ -1,4 +1,5 @@
-"""K31_KV_HOST=1 (k31.sh KV_HOST_GB=N; off by default): a second level of the prefix cache in host memory.
+"""K31_KV_HOST=1 (k31.sh; on by default since 1.6, KV_HOST_GB=0 turns it off): a second level of the prefix cache in host
+memory.
 
 The GPU's KV cache holds 27 blocks of 16,384 tokens (KV_BYTES 16 GiB): about two idle 128K conversations beside a
 running request. A conversation that falls out of it is read again from its first token when it comes back (~18 s at
@@ -14,9 +15,16 @@ start-up
     never move.
   - the KV cache allocation runs with expandable_segments off (vllm.device_allocator.alloc_conf.non_expandable_
     allocations); the allocator setting is back on for everything after it.
-  - before the store is allocated: host memory must hold it with K31_KV_HOST_RESERVE_GB (20) to spare, and the
-    container's memory limit must hold it; otherwise the start stops with a message that names the largest KV_HOST_GB
-    that fits. Then one line: blocks, bytes per block, GiB, the time pinning took.
+  - the store's size, decided before it is allocated, after the model has loaded (the moment the engine's own memory
+    is known): host memory must keep K31_KV_HOST_RESERVE_GB (20) available beside it, and the container's memory limit
+    must hold it with 4 GiB to spare.
+    K31_KV_HOST_AUTO=1 (k31.sh when KV_HOST_GB is not set): the largest store up to the size k31.sh passed (44 GiB, or
+    less where the container limit could not grow that far) that fits; under K31_KV_HOST_MIN_GB (20 GiB, where it
+    would hold little that GPU memory does not) the store is off: one block is allocated (vLLM's connector needs one)
+    and the scheduler side neither stores nor loads anything. The worker decides the block count; vLLM hands the same
+    count to the scheduler side (EngineCore reads the worker's count before it builds the scheduler).
+    An explicit KV_HOST_GB=N that does not fit stops the start with a message that names the largest KV_HOST_GB that
+    fits. Either way one line says what the store got: blocks, bytes per block, GiB, the time pinning took.
 the store's scheduler side (vllm.v1.simple_kv_offload.manager.SimpleCPUOffloadScheduler)
   1 tail: a prompt whose length is a multiple of 64 stores its tail block. vLLM looks for the tail at n // 64 * 64,
     the attention manager registers it at (n - 1) // 64 * 64, so that block was never copied and the conversation came
@@ -56,6 +64,9 @@ ON = os.environ.get("K31_KV_HOST", "0") == "1"
 MIN_STORE = int(os.environ.get("K31_KV_HOST_MIN_STORE", "4096") or 0)
 MIN_HIT = int(os.environ.get("K31_KV_HOST_MIN_HIT", "1024") or 0)
 RESERVE_GB = float(os.environ.get("K31_KV_HOST_RESERVE_GB", "20") or 0)
+AUTO = os.environ.get("K31_KV_HOST_AUTO", "0") == "1"
+MIN_GB = float(os.environ.get("K31_KV_HOST_MIN_GB", "20") or 0)
+CG_MARGIN = 4 << 30
 DEMOTE = os.environ.get("K31_KV_HOST_DEMOTE", "1") != "0"
 AUDIT = os.environ.get("K31_KV_HOST_AUDIT", "0") == "1"
 LOG_EVERY = float(os.environ.get("K31_KV_HOST_LOG_EVERY", "60") or 60)
@@ -265,6 +276,25 @@ def check_memory(pool_bytes: int, bpb: int, setting=None, mi=None, cg="read") ->
         f", container room {cg[1] / GIB:.1f} of {cg[0] / GIB:.0f} GiB" if cg is not None else "")
 
 
+def auto_blocks(cap_blocks: int, bpb: int, mi=None, cg="read"):
+    """(blocks, why) for the automatic size: the most blocks, up to cap_blocks, that leave RESERVE_GB of MemAvailable
+    and CG_MARGIN of the container's room; (1, why) when that is under MIN_GB (the store off)."""
+    mi = meminfo() if mi is None else mi
+    cg = cgroup_room() if cg == "read" else cg
+    avail = mi.get("MemAvailable", 0)
+    fit = avail - int(RESERVE_GB * GIB)
+    why = f"{avail / GIB:.1f} GiB of host memory available, {RESERVE_GB:g} GiB kept free"
+    if cg is not None:
+        fit = min(fit, cg[1] - CG_MARGIN)
+        why += f"; {cg[1] / GIB:.1f} GiB of room under the engine's memory limit, 4 GiB kept free"
+    n = int(max(0, min(cap_blocks, fit // bpb)))
+    if n * bpb < MIN_GB * GIB:
+        return 1, (f"the KV store in host memory is off: after the model loaded, this host had {why}, which leaves "
+                   f"{max(fit, 0) / GIB:.1f} GiB, under the {MIN_GB:g} GiB a useful store needs. KV_HOST_GB=N in "
+                   f"config.env sets a size (the start stops if it does not fit); KV_HOST_GB=0 turns this check off.")
+    return n, f"sized automatically, {'the most k31.sh offered' if n == cap_blocks else 'the most that fits'}: {why}"
+
+
 def patch_worker(module) -> None:
     """vllm.v1.simple_kv_offload.worker: the memory check and the start-up line; the digest switch"""
     cls = module.SimpleCPUOffloadWorker
@@ -273,16 +303,28 @@ def patch_worker(module) -> None:
     orig_init = cls._init_cpu_mode
 
     def _init_cpu_mode(self, unique_gpu_caches, total_bytes_per_block, device):
-        pool = self.num_cpu_blocks * total_bytes_per_block
         gb = os.environ.get("KV_HOST_GB") or os.environ.get("K31_KV_HOST_GB")
-        before = check_memory(pool, total_bytes_per_block, setting=f"KV_HOST_GB={gb}" if gb else None)
+        if AUTO:                              # the size from the memory the loaded engine left (vLLM reads it back)
+            self.num_cpu_blocks, why = auto_blocks(self.num_cpu_blocks, total_bytes_per_block)
+            before = None
+        else:
+            why = None
+            before = check_memory(self.num_cpu_blocks * total_bytes_per_block, total_bytes_per_block,
+                                  setting=f"KV_HOST_GB={gb}" if gb else None)
+        pool = self.num_cpu_blocks * total_bytes_per_block
         t = time.perf_counter()
         out = orig_init(self, unique_gpu_caches, total_bytes_per_block, device)
         dt = time.perf_counter() - t
         after = meminfo().get("MemAvailable", 0) / GIB
-        _LOG(f"KV store in host memory: {self.num_cpu_blocks} blocks x {total_bytes_per_block:,} bytes = "
-             f"{pool / GIB:.2f} GiB{f' (KV_HOST_GB={gb})' if gb else ''}, {len(unique_gpu_caches)} region(s), "
-             f"allocated and pinned in {dt:.1f} s; {before}, {after:.1f} GiB available after")
+        if why is not None and self.num_cpu_blocks <= 1:
+            _LOG(why)
+        else:
+            _LOG(f"KV store in host memory: {self.num_cpu_blocks} blocks x {total_bytes_per_block:,} bytes = "
+                 f"{pool / GIB:.2f} GiB" + (f" ({why})" if why else f" (KV_HOST_GB={gb}; {before})" if gb else
+                                            f" ({before})")
+                 + f"; {len(unique_gpu_caches)} region(s), allocated and pinned in {dt:.1f} s, {after:.1f} GiB "
+                 f"available after." + (" KV_HOST_GB=N in config.env sets a size, KV_HOST_GB=0 turns the store off."
+                                        if why else ""))
         _Digest.init(self)
         return out
 
@@ -519,6 +561,18 @@ def patch_manager(module) -> None:
         return
     from vllm.v1.core.kv_cache_utils import make_block_hash_with_group_id
 
+    # -- off: in automatic mode the worker allocates one block when the host has no room for a useful store (it hands
+    # vLLM that count; EngineCore passes it here). The store then neither stores (as change 2 for every prompt) nor
+    # loads (as change 3 for every hit).
+    orig_ctor = cls.__init__
+
+    def __init__(self, *args, **kwargs):
+        orig_ctor(self, *args, **kwargs)
+        self._k31_off = AUTO and self.num_cpu_blocks <= 1
+        if self._k31_off:
+            _LOG("scheduler: the store is off (no room for it on this host): nothing is stored or loaded")
+    cls.__init__ = __init__
+
     # -- 2, 4, audit of loads --------------------------------------------------------------------------------------
     orig_alloc = cls.update_state_after_alloc
 
@@ -529,7 +583,8 @@ def patch_manager(module) -> None:
                 self._free_pending_cpu_hit(pending)
         had = request.request_id in self._reqs_to_load
         out = orig_alloc(self, request, blocks, num_external_tokens)
-        if MIN_STORE and request.num_prompt_tokens < MIN_STORE and not self._lazy_mode:
+        off = getattr(self, "_k31_off", False)
+        if (off or MIN_STORE and request.num_prompt_tokens < MIN_STORE) and not self._lazy_mode:
             if self._reqs_to_store.pop(request.request_id, None) is not None:     # 2: nothing of it is stored
                 STATS["store_skipped_short"] += 1
         st = self._reqs_to_load.get(request.request_id)
@@ -549,7 +604,7 @@ def patch_manager(module) -> None:
 
     def get_num_new_matched_tokens(self, request, num_computed_tokens):
         n, is_async = orig_match(self, request, num_computed_tokens)
-        if n and MIN_HIT and n < MIN_HIT:
+        if n and (getattr(self, "_k31_off", False) or MIN_HIT and n < MIN_HIT):
             pending = self._pending_cpu_hits.pop(request.request_id, None)
             if pending is not None:
                 self._free_pending_cpu_hit(pending)

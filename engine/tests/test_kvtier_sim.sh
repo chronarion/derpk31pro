@@ -2,7 +2,8 @@
 # The KV store's CPU suite (k31_engine/kvtier.py): engine/tests/kvtier_sim.py's scenarios in the kimi-k31 image without
 # a GPU (no network, cores 50-71, nice 19, no core dumps), the image's scheduler and connector with kvtier's changes and
 # its audit installed. Three groups: one step at a time; two steps in flight (the engine's batch queue under async
-# scheduling, loads landing before the previous step's forward); drafts with rejections (4 per step, DSpark-like).
+# scheduling, loads landing before the previous step's forward); drafts with rejections (4 per step, DSpark-like); the
+# automatic mode (a 1-block store is off: nothing stored or loaded; a store shrunk to 24 GiB works as any other).
 #   engine/tests/test_kvtier_sim.sh [OUT_DIR] [SUITE]      SUITE: quick (no long soak) | full (default: adds a soak of
 #                                                           10^6 steps) | a list of case names
 # Output: OUT_DIR/<case>.out (default ./kvtier-sim), one line per case, "KVTIER SIM: ALL PASS" or the failed cases.
@@ -53,6 +54,11 @@ CASES=(
   "d-soak11|$SOAK11 --drafts 4"
   "d-soak12|$SOAK12 --drafts 4 --copy-delay 2"
   "d-soak13|$SOAK13 --drafts 4 --copy-delay 5 --accept 0.4"
+  "o-soak|$SOAK11 --auto --host-gib 0.6 --expect-off"
+  "o-churn|$CHURN --auto --host-gib 0.6 --expect-off"
+  "o-preempt|preempt --prompt 30000 --gen 20000 --auto --host-gib 0.6 --expect-off --inflight 2"
+  "a-soak|$SOAK12 --auto --host-gib 24 --async-sched --copy-delay 2"
+  "a-churn|$CHURN --auto --host-gib 24"
 )
 LONG=("s-soak1m|soak --iters 1000000 --max-steps 1000000 --convs 40 --abort 0.0005 --reset 0.00002 --seed 14 --host-gib 44")
 case "$SUITE" in
