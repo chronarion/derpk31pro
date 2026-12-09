@@ -16,7 +16,8 @@ is decoding 1 to 3% slower (engine steps per second, `default`, 1.6 and 1.7 in t
 0.979 of 1.6's). Outputs are not bit for bit 1.6's: the rebuilt state adds the same terms in another order, a
 difference at float32 rounding. It is on in every profile, and `KDA_RECOVER=0` in `config.env` turns it off (see [Room
 for several long conversations](#room-for-several-long-conversations)). Upgrading: pull; nothing to download or build.
-The first start compiles the new kernels, about 10 seconds.
+Each start now ends with two short warm-up requests (10 to 15 seconds), so the first real request does not wait for
+new kernels to compile.
 
 Notes on earlier versions are in the [release notes](https://github.com/chronarion/derpk31pro/releases).
 
@@ -48,9 +49,9 @@ MegaMoE, the expert kernel from DeepGEMM, which computes a whole expert layer in
 
 | profile | decode, 1 / 2 / 4 conversations at once | reading a prompt (32K / 128K tokens) | GPQA Diamond (198 questions) |
 |---|---|---|---|
-| `default` (GB300 + RTX PRO 6000) | 82.1 / 110.5 / 136.7 tokens/s (1.5) | 3,833 / 4,019 tokens/s (1.5) | 186.3 (runs: 186, 185, 188; 1.0) |
+| `default` (GB300 + RTX PRO 6000) | 76.4 / 108.8 / 131.4 tokens/s (1.7) | 3,830 / 4,066 tokens/s (1.7) | 186.3 (runs: 186, 185, 188; 1.0) |
 | `nortx` (GB300 alone) | 72.0 / 86.4 / 108.9 tokens/s (1.3) | 3,822 / 4,100 tokens/s (1.3) | 183 (one run of 1.1; 1.0: 187.0, runs 188, 186); 1.2: 3 of 3 long-reasoning spot checks |
-| `fast` (GB300 + RTX PRO 6000) | 102.2 / 158.0 / 209.8 tokens/s (1.5) | 3,821 / 4,049 tokens/s (1.5) | 188 (one run of 1.5) |
+| `fast` (GB300 + RTX PRO 6000) | 102.9 / 147.3 / 202.1 tokens/s (1.7) | 3,821 / 4,049 tokens/s (1.5) | 188 (one run of 1.5) |
 | `fast-nortx` (GB300 alone) | 88.3 / not measured / not measured (before 1.4) | 2,246 / 2,215 tokens/s (before 1.4) | not measured |
 
 Every profile serves up to four conversations of up to 262,144 tokens each (a 260,000-token prompt reads at over
@@ -65,6 +66,15 @@ with the settings `fast` had before).
 | `fast-nortx` | 0.118 / 0.121 (science questions only) | 2.39 (science questions only) | not measured | not measured | 0.1006 / 0.0756 |
 | the official model, for scale | 0.003 | under 0.01 on science questions, up to 0.8 on chat | 0 | | 0 / 0 |
 
+- **What 1.7 re-measured** (1.7 alone; its cost against 1.6 is the development measurement in [Room for several long
+  conversations](#room-for-several-long-conversations)): `default` decodes 76.4 / 108.8 / 131.4 tokens/s at 1 / 2 / 4
+  conversations (32.83 / 43.94 / 52.85 engine steps per second, 2 runs each) and reads prompts at 3,830 / 4,066 tokens/s
+  at 32K / 128K; `fast` decodes 102.9 / 147.3 / 202.1 tokens/s (42.52 / 61.20 / 81.05 engine steps per second, 2 runs
+  each). Four 60K-token prompts with 2,000 tokens each, sent together: all four answer together, none restarted; one
+  short conversation holds 2 of the 26 blocks. order_check: 24 of 24 answers consistent with one conversation at a time,
+  96 of 96 with four at once; GSM8K, 16 questions four at once: 15 of 16 right; the KV store's digests: 5 of 5 blocks
+  copied back equal to their copies. `nortx` and `fast-nortx` started with RecoverSSM and the store on and answered two
+  short questions right.
 - **What 1.5 re-measured:** `fast` against 1.4 on lil-bench in the same hour, one run each: decode 102.2 / 158.0
   / 209.8 tokens/s at 1 / 2 / 4 conversations (1.4: 106.8 / 141.2 / 183.0; 42.31 engine steps per
   second with one conversation, 1.4: 42.44), prompts 3,821 / 4,049 tokens/s at 32K / 128K (1.4: 3,906
