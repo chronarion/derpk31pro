@@ -6,7 +6,8 @@ vLLM loads a checkpoint without routed experts (store/kstrip). This hook
      mode "staged" SLOTS (16) staging rows;
   2. after the model has loaded (GPUModelRunner.load_model), reads each layer's resident experts from Moonshot's
      checkpoint (K31_NATIVE, the official shards) and writes them into the rows through the module's own kernel-layout
-     loader (`_load_weight`); in mode "staged" also loads the layer's Grace bank (2-bit records, store/build_store.py,
+     loader (`_load_weight`), or with K31_EXACT_SRC=store rebuilds the same rows from the record store's hi2 + lo2
+     records (exactsrc.py); in mode "staged" also loads the layer's Grace bank (2-bit records, store/build_store.py,
      from K31_HI2) into pinned host memory; then checks the first MoE layer against float32 reference formulas;
   3. per MoE call maps the router's picks to rows (CUDA-graph safe: fixed shapes, device data):
        hbm:     resident expert -> its row; anything else is cut (id -1: the kernel skips the pick);
@@ -74,6 +75,11 @@ BANK = int(os.environ.get("K31_BANK", "300"))
 STRONG = int(os.environ.get("K31_STRONG", "3"))
 HI2 = os.environ.get("K31_HI2", "/hi2")
 NATIVE = os.environ.get("K31_NATIVE", "/native")
+# K31_EXACT_SRC=store (1.8, exactsrc.py): the resident experts' rows rebuilt from the record store's hi2 + lo2 records
+# (the merge promotions use; the checkpoint's rows bit for bit) instead of read from K31_NATIVE, which is then not read
+# at all (needs mode staged and every MoE layer's whole hi2 and lo2 files); native (the default here; k31.sh picks
+# store when NATIVE is unset): the official shards
+EXACT_SRC = os.environ.get("K31_EXACT_SRC", "") or "native"
 STAGER_SMS = int(os.environ.get("K31_STAGER_SMS", "24"))
 # K31_STAGER_SMS_EAGER: SMs per stager launch on prompt chunks (the eager path stages every bank candidate in rounds,
 # with nothing else running beside it; 24 SMs read ~306 GB/s of records, the C2C link carries ~450)
@@ -1437,7 +1443,21 @@ def _bind(runner) -> None:
             raise RuntimeError(f"K31: the Grace pool and the late tier (K31_POOL, K31_LATE) compute hi2-k1 records in "
                                f"place; {HI2} is {recfmt.fmt(layout)}")
         _LOG(f"record store {HI2}: {recfmt.fmt(layout)}, {layout['record_bytes']:,} B per record")
-    ck = Experts(NATIVE)
+    if EXACT_SRC not in ("native", "store"):
+        raise RuntimeError(f"K31_EXACT_SRC={EXACT_SRC}: native (the official checkpoint) or store (hi2 + lo2 records)")
+    if EXACT_SRC == "store":
+        if MODE != "staged":
+            raise RuntimeError("K31_EXACT_SRC=store needs K31_MODE=staged (the rows come from the record store)")
+        from .storefiles import problems
+        msg, summary = problems(HI2, sorted(LAYERS))
+        if msg:
+            raise RuntimeError(f"K31_EXACT_SRC=store: {msg}")
+        from .exactsrc import StoreRows
+        ck = StoreRows(HI2, layout, blocks=int(os.environ.get("K31_MERGE_BLOCKS", "152")))
+        _LOG(f"exact rows from the record store {HI2} ({summary}; K31_EXACT_SRC=store): the official checkpoint is "
+             f"not read")
+    else:
+        ck = Experts(NATIVE)
     t0, nbytes, bank_bytes = time.time(), 0, 0
     first = min(LAYERS)
     _LAST_MOE[0] = max(LAYERS)
@@ -1474,6 +1494,9 @@ def _bind(runner) -> None:
             torch.cuda.empty_cache()
         for b0 in range(0, st.S, Experts.BATCH):
             batch = st.hbm[b0:b0 + Experts.BATCH]
+            if EXACT_SRC == "store":                 # merged from the records straight into their rows
+                nbytes += ck.write_rows(idx, batch, st.mod, st.slots + b0, dev)
+                continue
             tensors = ck.read_layer(idx, batch)
             nbytes += ck.last_bytes
             for r, e in enumerate(batch, start=b0):
@@ -1526,11 +1549,31 @@ def _bind(runner) -> None:
                 st.ring_owner = torch.tensor(st.hbm[st.S - RING:], dtype=torch.int32, device=dev)
                 st.ring_stager = RingStager(st.mod, DEFER_BASE, st.ring_base, layout, sms=STAGER_SMS)
             st.layout = layout
-            if idx == first and SELFCHECK and st.bank:
+            if idx == first and SELFCHECK and st.bank and EXACT_SRC == "native":
                 some = st.bank[:12]
                 t = ck.read_layer(idx, some)
                 bank_keep = {e: {s: (p.clone(), q.clone()) for s, (p, q) in t[e].items()} for e in some}
-        if idx == first and SELFCHECK:
+        if idx == first and SELFCHECK and EXACT_SRC == "store":
+            # no checkpoint: the bound rows against their records byte for byte, then the same check of the kernel as
+            # with the checkpoint, its reference weights rebuilt from the same experts' records (exactsrc.py)
+            from . import exactsrc
+            torch.cuda.synchronize(dev)
+            res_e, bank_e = [int(e) for e in st.hbm[:24]], [int(e) for e in (st.bank or [])[:12]]
+            hi, lo = exactsrc.read_records(HI2, idx, res_e + bank_e, layout)
+            bad = exactsrc.check_rows(st.mod, [(st.slots + r, e) for r, e in enumerate(res_e)], hi, lo, layout)
+            if bad:
+                raise RuntimeError(f"K31_EXACT_SRC=store self-check: layer {idx}'s rows differ from their hi2 + lo2 "
+                                   f"records: {bad[:4]}")
+            _LOG(f"self-check (K31_EXACT_SRC=store): {len(res_e)} rows of layer {idx} equal their hi2 + lo2 records "
+                 f"byte for byte (codes and scales)")
+
+            def ckpt(k):                             # on the GPU, kept on the CPU as the checkpoint's copies are
+                t = exactsrc.checkpoint_tensors(hi[k].to(dev), lo[k].to(dev), layout)
+                return {s: (p.cpu(), q.cpu()) for s, (p, q) in t.items()}
+            keep = {e: ckpt(k) for k, e in enumerate(res_e)}
+            bank_keep = {e: ckpt(len(res_e) + k) for k, e in enumerate(bank_e)}
+            _selfcheck(st, keep, cfg, dev, bank_keep)
+        elif idx == first and SELFCHECK:
             torch.cuda.synchronize(dev)
             _selfcheck(st, keep, cfg, dev, bank_keep)
         if idx % 10 == 0:
@@ -1551,8 +1594,8 @@ def _bind(runner) -> None:
         _bind_joint(dev, layout)
     if MODE == "staged":
         from .residency import Residency
-        _RES.append(Residency(LAYERS, NATIVE, PROMOTE, PROMOTE_WORKERS, dev, _write_expert, HI2, layout,
-                              bank_promote=BANK_PROMOTE))
+        _RES.append(Residency(LAYERS, NATIVE if EXACT_SRC == "native" else "", PROMOTE, PROMOTE_WORKERS, dev,
+                              _write_expert, HI2, layout, bank_promote=BANK_PROMOTE))
         _RES[0].bulk_mode = lambda: _BULK[0] is not None and bool(_BULK[0].mode)   # K31_BULK_RES_PAUSE (residency.py)
         n_lo = sum(os.path.exists(os.path.join(HI2, f"L{i:02d}.lo2")) for i in LAYERS)
         _LOG(f"residency: promotions {'by merge of hi2 + lo2 records' if n_lo == len(LAYERS) else f'by merge in {n_lo} of {len(LAYERS)} layers, else from the official shards'}")
@@ -1570,7 +1613,8 @@ def _bind(runner) -> None:
                   else " and computed by the next layer's call (lands one layer late)")
                if DEFER else "")
             if MODE == "staged" else "")
-         + f", the rest cut; bound in {time.time() - t0:.0f} s ({nbytes / 1e9:.0f} GB read from {NATIVE})")
+         + f", the rest cut; bound in {time.time() - t0:.0f} s ({nbytes / 1e9:.0f} GB read from "
+           f"{HI2 + ' (hi2 + lo2 records)' if EXACT_SRC == 'store' else NATIVE})")
     if LATE:                                     # after the band and the residency (the plan reads their pooled maps)
         from . import latetier
         _LT[0] = latetier.bind(LAYERS, dev, cfg, runner.model, max(LAYERS), DEFER, FUSE_UP, MODE)

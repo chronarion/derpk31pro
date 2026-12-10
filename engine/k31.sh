@@ -4,8 +4,9 @@
 #   k31.sh up [PROFILE]     start (PROFILE = profiles/PROFILE.env, default: default)
 #   k31.sh down | status | logs [N]
 # Paths and GPUs come from ../config.env (copy config.example.env and edit it) or the environment. The served model is
-# a stripped checkpoint (MODEL, no routed experts); the engine reads the resident experts from the official checkpoint
-# (NATIVE) and the 2-bit records from the record store (HI2_DIR, store/build_store.py).
+# a stripped checkpoint (MODEL, no routed experts); the engine reads the 2-bit records from the record store (HI2_DIR,
+# store/build_store.py) and the experts in GPU memory from the official checkpoint (NATIVE) or, without it, rebuilds
+# them from the record store's hi2 + lo2 records (K31_EXACT_SRC, below).
 set -u
 D=$(cd "$(dirname "$0")" && pwd)
 REPO=$(cd "$D/.." && pwd)
@@ -41,7 +42,13 @@ if [ "${K31_POOL:-0}" = 1 ]; then
 fi
 IMG=${IMG:-vllm/vllm-openai:kimi-k31}
 MODEL=${MODEL:?set MODEL (the stripped checkpoint, store/run_kstrip.sh) in config.env}
-NATIVE=${NATIVE:?set NATIVE (the official moonshotai/Kimi-K3.1-Pro checkpoint) in config.env}
+# The experts in GPU memory (since 1.8, k31_engine/exactsrc.py): their exact MXFP4 rows are read from the official
+# checkpoint (NATIVE) or rebuilt from the record store's hi2 + lo2 records, the same bits either way. K31_EXACT_SRC
+# unset: the checkpoint when NATIVE is set, else the record store. native: the checkpoint (needs NATIVE). store: the
+# record store, and NATIVE is neither mounted nor read, so the checkpoint can be deleted once the record store and the
+# stripped checkpoint are built (both are built from it). The record store must then hold every layer's hi2 and lo2
+# files whole (k31_engine/storefiles.py checks the sizes before anything starts).
+NATIVE=${NATIVE:-}
 DRAFT=${DRAFT:-}
 HI2_DIR=${HI2_DIR:?set HI2_DIR (the record store, store/build_store.py) in config.env}
 STATE=${STATE:-$REPO/state}
@@ -194,6 +201,23 @@ up() {
   [ -n "$GEN_DEFAULTS" ] && GEN_ARGS=(--override-generation-config "$GEN_DEFAULTS")
   mkdir -p $KLD_DIR
   [ -z "${DRAFTS:-}" ] || [ -n "$DRAFT" ] || { log "DRAFTS needs DRAFT (the DSpark drafter checkpoint) in config.env"; return 1; }
+  case "${K31_EXACT_SRC:-}" in
+    "") if [ -n "$NATIVE" ]; then _src=native; else _src=store; fi ;;
+    native|store) _src=$K31_EXACT_SRC ;;
+    *) log "K31_EXACT_SRC=$K31_EXACT_SRC: native reads the experts in GPU memory from the official checkpoint (NATIVE), store rebuilds them from the record store (HI2_DIR); unset picks native when NATIVE is set, else store"; return 1 ;;
+  esac
+  if [ $_src = store ]; then
+    [ "${K31_MODE:-hbm}" = staged ] || { log "Rebuilding the experts in GPU memory from the record store needs K31_MODE=staged, which every shipped profile sets; this one runs mode ${K31_MODE:-hbm}. Set NATIVE to the official checkpoint in config.env to read them from there."; return 1; }
+    [ -d "$HI2_DIR" ] || { log "missing $HI2_DIR"; return 1; }
+    _sf=$(python3 -I "$D/k31_engine/storefiles.py" "$HI2_DIR") || { log "$_sf"; return 1; }
+    log "experts in GPU memory: rebuilt from the record store's hi2 + lo2 records, the same bits as the official checkpoint ($_sf)$([ -n "$NATIVE" ] && echo "; NATIVE is set but not read (K31_EXACT_SRC=store)")"
+    export K31_EXACT_SRC=store
+    NATIVE=
+  else
+    [ -n "$NATIVE" ] || { log "K31_EXACT_SRC=native needs NATIVE (the official moonshotai/Kimi-K3.1-Pro checkpoint) in config.env. Without the checkpoint, leave K31_EXACT_SRC unset: the engine then rebuilds the experts in GPU memory from the record store."; return 1; }
+    [ -e "$NATIVE" ] || { log "NATIVE=$NATIVE (the official checkpoint) does not exist. If you deleted it after building the record store, remove the NATIVE line from config.env: the engine then rebuilds the experts in GPU memory from the record store, bit for bit the same."; return 1; }
+    log "experts in GPU memory: read from the official checkpoint (NATIVE); without NATIVE they are rebuilt from the record store, the same bits"
+  fi
   for p in $MODEL $NATIVE ${DRAFTS:+$DRAFT} $HI2_DIR ${MEANS_DIR:+$MEANS_DIR}; do   # docker would create missing paths as root
     [ -e "$p" ] || { log "missing $p"; return 1; }
   done
@@ -261,7 +285,7 @@ up() {
   docker run -d --name $NAME --restart no --device nvidia.com/gpu=$GB --ipc host --network host \
     --cap-add SYS_NICE --cap-add IPC_LOCK --ulimit memlock=-1 --ulimit stack=67108864 --ulimit core=0 \
     --security-opt label=disable ${ENGINE_MEM:+--memory $ENGINE_MEM} ${CPUS:+--cpuset-cpus $CPUS} \
-    -v $MODEL:/model:ro -v $NATIVE:/native:ro -v $D:/engine:ro ${DRAFTS:+-v $DRAFT:/draft:ro} -v ${RANK_DIR:-$REPO/tools/runner/universes}:/rank:ro \
+    -v $MODEL:/model:ro ${NATIVE:+-v $NATIVE:/native:ro} -v $D:/engine:ro ${DRAFTS:+-v $DRAFT:/draft:ro} -v ${RANK_DIR:-$REPO/tools/runner/universes}:/rank:ro \
     -v $STATE/vllm:/root/.cache/vllm -v $STATE/flashinfer:/root/.cache/flashinfer -v $STATE/triton:/root/.triton \
     -v $STATE/dg:/root/.deep_gemm -v $STATE/nv:/root/.nv -v $STATE/torch_ext:/torch_ext -e TORCH_EXTENSIONS_DIR=/torch_ext \
     -v $KLD_DIR:/kl ${MEANS_DIR:+-v $MEANS_DIR:/means:ro} -v $HI2_DIR:/hi2:ro -e K31_HI2=/hi2 -e K31_BANK=${K31_BANK:-300} -e K31_STRONG=${K31_STRONG:-3} \
@@ -269,7 +293,7 @@ up() {
     -e K31_MERGE_BLOCKS=${K31_MERGE_BLOCKS:-152} -e K31_TIMING=${K31_TIMING:-1} \
     ${OVERLAY:+-v $OVERLAY:/usr/local/lib/python3.12/dist-packages/vllm/third_party/deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe_situ.cuh:ro} \
     ${MEGAMOE_FORK:+-v $FORK_INC/impls/sm100_fp8_fp4_mega_moe_situ.cuh:/usr/local/lib/python3.12/dist-packages/vllm/third_party/deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe_situ.cuh:ro -v $FORK_INC/scheduler/mega_moe.cuh:/usr/local/lib/python3.12/dist-packages/vllm/third_party/deep_gemm/include/deep_gemm/scheduler/mega_moe.cuh:ro} \
-    -e PYTHONPATH=/engine/hook:/engine -e K31_ENGINE=1 -e K31_MODE=${K31_MODE:-hbm} -e K31_NATIVE=/native \
+    -e PYTHONPATH=/engine/hook:/engine -e K31_ENGINE=1 -e K31_MODE=${K31_MODE:-hbm} ${NATIVE:+-e K31_NATIVE=/native} \
     -e K31_RANK=${K31_RANK:-/rank/rank-native.json} -e K31_HBM=${K31_HBM:-115} ${K31_ROWMAP:+-e K31_ROWMAP=$K31_ROWMAP} \
     -e HF_HUB_OFFLINE=1 -e VLLM_LOGGING_LEVEL=INFO -e PYTHONUNBUFFERED=1 ${EXTRA:-} \
     ${ALLOC_CONF:+-e PYTORCH_CUDA_ALLOC_CONF=$ALLOC_CONF} \
