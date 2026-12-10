@@ -46,8 +46,9 @@ MODEL=${MODEL:?set MODEL (the stripped checkpoint, store/run_kstrip.sh) in confi
 # checkpoint (NATIVE) or rebuilt from the record store's hi2 + lo2 records, the same bits either way. K31_EXACT_SRC
 # unset: the checkpoint when NATIVE is set, else the record store. native: the checkpoint (needs NATIVE). store: the
 # record store, and NATIVE is neither mounted nor read, so the checkpoint can be deleted once the record store and the
-# stripped checkpoint are built (both are built from it). The record store must then hold every layer's hi2 and lo2
-# files whole (k31_engine/storefiles.py checks the sizes before anything starts).
+# stripped checkpoint are built (both are built from it) or downloaded. The record store must then be in the format the
+# profile asks for (K31_REC_FMT) and hold every layer's hi2 and lo2 files whole (k31_engine/storefiles.py checks
+# layout.json and the sizes before anything starts).
 NATIVE=${NATIVE:-}
 DRAFT=${DRAFT:-}
 HI2_DIR=${HI2_DIR:?set HI2_DIR (the record store, store/build_store.py) in config.env}
@@ -209,7 +210,7 @@ up() {
   if [ $_src = store ]; then
     [ "${K31_MODE:-hbm}" = staged ] || { log "Rebuilding the experts in GPU memory from the record store needs K31_MODE=staged, which every shipped profile sets; this one runs mode ${K31_MODE:-hbm}. Set NATIVE to the official checkpoint in config.env to read them from there."; return 1; }
     [ -d "$HI2_DIR" ] || { log "missing $HI2_DIR"; return 1; }
-    _sf=$(python3 -I "$D/k31_engine/storefiles.py" "$HI2_DIR") || { log "$_sf"; return 1; }
+    _sf=$(python3 -I "$D/k31_engine/storefiles.py" "$HI2_DIR" ${K31_REC_FMT:+--format $K31_REC_FMT}) || { log "$_sf"; return 1; }
     log "experts in GPU memory: rebuilt from the record store's hi2 + lo2 records, the same bits as the official checkpoint ($_sf)$([ -n "$NATIVE" ] && echo "; NATIVE is set but not read (K31_EXACT_SRC=store)")"
     export K31_EXACT_SRC=store
     NATIVE=

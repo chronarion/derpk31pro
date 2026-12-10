@@ -5,9 +5,10 @@
 # K31_EXACT_SRC=store reaches the container and one line says so; the same with K31_EXACT_SRC=store beside NATIVE
 # (NATIVE is then neither mounted nor checked), and from config.env without export. Refused before anything starts,
 # each with a plain line: K31_EXACT_SRC=native without NATIVE, NATIVE pointing at nothing, a record store without
-# layout.json or with a layer's lo2 or hi2 file missing or short (the line names the layers and the command that
-# writes them), a profile that does not run mode staged, another value. The store check (one stat per file) is timed:
-# under 5 s. The record stores are sparse files of the real sizes (no disk space). Nothing starts: the stubs log their
+# layout.json, in another format than the profile's (a hi2-k1 store for the shipped profiles) or one the engine does
+# not read, or with a layer's lo2 or hi2 file missing or short (the line names the layers and the command that writes
+# them), a profile that does not run mode staged, another value. The store check (one stat per file) is timed: under
+# 5 s. The record stores are sparse files of the real sizes (no disk space). Nothing starts: the stubs log their
 # arguments.
 #   engine/tests/test_k31sh_exactsrc.sh [WORKDIR]     (WORKDIR: an empty folder; default mktemp)
 set -u
@@ -19,8 +20,10 @@ mkdir -p "$W/repo/engine/k31_engine"; cp "$SRC/engine/k31_engine/storefiles.py" 
 printf 'export K31_MODE=hbm DRAFTS=4\n' > "$W/repo/engine/profiles/plainhbm.env"   # (a profile in mode hbm)
 store() {   # store DIR [skip-file...]: a hi2-k2 record store's layout.json and 92 layers of sparse files, real sizes
   local d=$1 L; shift; mkdir -p "$d"
-  printf '{"format": "hi2-k2", "experts": 896, "record_bytes": 8527872, "lo2_record_bytes": 9289728, "codes_bytes": 8257536}\n' > "$d/layout.json"
-  for L in $(seq -w 1 92); do truncate -s $((896 * 8527872)) "$d/L$L.hi2"; truncate -s $((896 * 9289728)) "$d/L$L.lo2"; done
+  printf '{"format": "%s", "experts": 896, "record_bytes": %d, "lo2_record_bytes": 9289728, "codes_bytes": 8257536}\n' \
+    ${FMT:-hi2-k2} $([ "${FMT:-hi2-k2}" = hi2-k1 ] && echo 9289728 || echo 8527872) > "$d/layout.json"
+  local R=$([ "${FMT:-hi2-k2}" = hi2-k1 ] && echo 9289728 || echo 8527872)
+  for L in $(seq -w 1 92); do truncate -s $((896 * R)) "$d/L$L.hi2"; truncate -s $((896 * 9289728)) "$d/L$L.lo2"; done
   for f in "$@"; do rm -f "$d/$f"; done
 }
 store "$W/hi2"
@@ -28,6 +31,8 @@ store "$W/hi2-nolo2" L05.lo2 L06.lo2 L07.lo2 L40.lo2
 store "$W/hi2-short"; truncate -s $((895 * 9289728)) "$W/hi2-short/L37.lo2"
 store "$W/hi2-nohi2" L12.hi2
 store "$W/hi2-nolayout" layout.json
+FMT=hi2-k1 store "$W/hi2-k1"
+FMT=hi2-k9 store "$W/hi2-k9"
 config() { cat > "$W/$1/config.env" <<EOC
 MODEL=$W/model
 HI2_DIR=${HI:-$W/hi2}
@@ -148,6 +153,19 @@ HI=$W/hi2-nolayout config repo
 run nolayout repo default
 { nothing_started && said "is not a complete record store: there is no layout.json"; } \
   && pass "no layout.json: refused with a plain line" || fail "nolayout (rc $RC): $(echo "$OUT" | tail -1)"
+HI=$W/hi2-k1 config repo
+run k1 repo default
+{ nothing_started && said "is a hi2-k1 record store, but this profile's maps are sized for hi2-k2" && said "download it from Hugging Face" \
+  && said "convert_store.py"; } \
+  && pass "a hi2-k1 store with a shipped profile (K31_REC_FMT=hi2-k2): refused, the line says where to get a hi2-k2 store" \
+  || fail "k1 (rc $RC): $(echo "$OUT" | tail -1)"
+run k1plain repo plainhbm K31_MODE=staged
+{ [ "$RC" = 0 ] && said "(92 layers, hi2-k1, hi2 + lo2 records complete"; } \
+  && pass "a hi2-k1 store with a profile that asks for no format: accepted" || fail "k1plain (rc $RC): $(echo "$OUT" | tail -1)"
+HI=$W/hi2-k9 config repo
+run k9 repo default
+{ nothing_started && said "holds records of the format 'hi2-k9', which this engine does not read"; } \
+  && pass "a store in a format the engine does not read: refused with a plain line" || fail "k9 (rc $RC): $(echo "$OUT" | tail -1)"
 HI=$W/hi2-nolo2 config repo "NATIVE=$W/native"
 run natnolo2 repo default
 { [ "$RC" = 0 ] && has "-v $W/native:/native:ro"; } && pass "NATIVE set: a store without lo2 files starts as before (no store check)" || fail "natnolo2 (rc $RC)"

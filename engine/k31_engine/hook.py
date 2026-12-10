@@ -1449,7 +1449,7 @@ def _bind(runner) -> None:
         if MODE != "staged":
             raise RuntimeError("K31_EXACT_SRC=store needs K31_MODE=staged (the rows come from the record store)")
         from .storefiles import problems
-        msg, summary = problems(HI2, sorted(LAYERS))
+        msg, summary = problems(HI2, sorted(LAYERS), os.environ.get("K31_REC_FMT", ""))
         if msg:
             raise RuntimeError(f"K31_EXACT_SRC=store: {msg}")
         from .exactsrc import StoreRows
