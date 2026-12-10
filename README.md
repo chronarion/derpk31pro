@@ -5,19 +5,15 @@ answered right (average of three runs; Moonshot reports 94.2%, 186.5 of 198), at
 conversation and 111 for four at once, reading prompts at 3,200 to 4,100 tokens per second. A `fast` profile trades
 some of that closeness for over 100 tokens per second.
 
-**New in 1.7:** several long conversations now run at once, without one waiting for another or cutting it off.
-Kimi's linear-attention layers carry a running state for each conversation, and with drafts the engine kept five
-copies of it, one per guessed token, in GPU memory. It now keeps one and rebuilds it for the tokens that were accepted
-(vLLM's RecoverSSM). That gives four of GPU memory's 26 blocks of 16,384 tokens back for every conversation in flight:
-four conversations with 60K-token prompts now answer together, three of 48.5K no longer push one out, and a 255K-token
-conversation leaves room for a second one of 60K. A short conversation holds 2 of the 26 blocks instead of 6. The cost
-is decoding 1 to 3% slower (engine steps per second, `default`, 1.6 and 1.7 in the same hour: 0.987 / 0.969 / 0.993 of
-1.6 at 1 / 2 / 4 conversations); prompts read as fast as before, and answers stay as close to the official model (KLD
-0.979 of 1.6's). Outputs are not bit for bit 1.6's: the rebuilt state adds the same terms in another order, a
-difference at float32 rounding. It is on in every profile, and `KDA_RECOVER=0` in `config.env` turns it off (see [Room
-for several long conversations](#room-for-several-long-conversations)). Upgrading: pull; nothing to download or build.
-Each start now ends with two short warm-up requests (10 to 15 seconds), so the first real request does not wait for
-new kernels to compile.
+**New in 1.8:** no official checkpoint needed. The model data the engine serves from, a stripped copy of the model
+and the record store that holds every expert in two 2-bit halves, is now on Hugging Face
+([chronarion/Kimi-K3.1-Pro-derpk31pro](https://huggingface.co/chronarion/Kimi-K3.1-Pro-derpk31pro), 1.59 TB): download
+it and start. Until 1.7 you downloaded the 1.56 TB official checkpoint and built the model data from it, which took
+a few hours and about 3.1 TB of the drive at the peak, and the engine read the checkpoint again at every start. It now
+rebuilds the experts it keeps in GPU memory from the record store's two halves, which combine into Moonshot's 4-bit
+weights exactly: every expert is computed from the same bits as before, so the model it serves is unchanged. If you
+built the model data yourself, you can delete the official checkpoint (see [Getting started](#getting-started)).
+Upgrading: pull; nothing to download or build.
 
 Notes on earlier versions are in the [release notes](https://github.com/chronarion/derpk31pro/releases).
 
@@ -120,8 +116,8 @@ with the settings `fast` had before).
 
 - A DGX Station GB300 (GB300 + Grace, 512 GB of CPU memory). The RTX PRO 6000 Blackwell is optional: the `nortx`
   profile runs on the GB300 alone, slower and less close to the official model (below).
-- One fast 4 TB NVMe drive for the model data (~3.0 TB: the official checkpoint, a stripped copy, and the 2-bit
-  records). Its read speed is part of the engine's speed: while decoding, the engine reads 9.4 to 10.2 GB/s from it
+- One fast 4 TB NVMe drive for the model data (1.59 TB: a stripped copy of the model and the record store, which holds
+  every expert in two 2-bit halves). Its read speed is part of the engine's speed: while decoding, the engine reads 9.4 to 10.2 GB/s from it
   (about 400 experts a second moving into GPU memory, and nearly as many 2-bit copies refreshed in CPU memory), and we
   have seen it keep the drive fully busy at 13.7 GB/s. Every number here was measured on a **WD_BLACK SN8100 4 TB**
   (PCIe Gen5 x4, 14 GB/s rated read). A Gen4 drive (about 7 GB/s) still works, but the experts follow the
@@ -130,18 +126,64 @@ with the settings `fast` had before).
   at every start the engine checks how fast the drive reads (a few seconds at most) and says in its log if it is slow
   and what the likely cause is ([below](#if-the-log-warns-about-the-model-drive)).
 - Docker with the NVIDIA Container Toolkit (CDI device names), and the `vllm/vllm-openai:kimi-k31` image.
-- The official checkpoint (`moonshotai/Kimi-K3.1-Pro`) and the DSpark drafter (`Inferact/Kimi-K3.1-Pro-DSpark`).
+- The model data and the DSpark drafter (`Inferact/Kimi-K3.1-Pro-DSpark`), both on Hugging Face. The official
+  checkpoint (`moonshotai/Kimi-K3.1-Pro`) is needed only to build the model data yourself or to measure KLD.
 
 ## Getting started
 
 ```bash
-cp config.example.env config.env     # then set the paths in it
+hf download chronarion/Kimi-K3.1-Pro-derpk31pro --local-dir /models/k31-derpk31pro     # the model data, 1.59 TB
+hf download Inferact/Kimi-K3.1-Pro-DSpark --local-dir /models/Inferact/Kimi-K3.1-Pro-DSpark
+hf download chronarion/derpk31pro-means k31-fmeans.safetensors --local-dir /models/k31-means
+cp config.example.env config.env     # its paths are the ones above; change them if your files are elsewhere
 ./build.sh                           # builds the engine's and the sidecar's GPU libraries inside the vLLM image
-docker build -t derpk31pro-runner tools/runner/docker
-engine/store/run_kstrip.sh           # the stripped checkpoint (everything but the experts), ~107 GB
-engine/store/run_build_store.sh --format hi2-k2   # the 2-bit records of every expert, packed scales, ~1.3 TB
 engine/k31.sh up                     # starts the server on 127.0.0.1:8113 (OpenAI-compatible API)
 ```
+
+The model data ([chronarion/Kimi-K3.1-Pro-derpk31pro](https://huggingface.co/chronarion/Kimi-K3.1-Pro-derpk31pro)) is
+what the engine serves from: `stripped/`, every tensor of the model except its routed experts, and `store/`, the
+record store. The record store is a lossless re-encoding of Moonshot's experts: each expert's 4-bit weights are split
+into two 2-bit halves. The first half serves on its own as the 2-bit copy that CPU memory and the RTX hold; for the
+experts it keeps in GPU memory, the engine puts both halves back together into the official weights, bit for bit.
+`sha256sum -c MANIFEST.sha256` in the download's folder checks the files (it reads all 1.59 TB once). At every start
+the engine checks in milliseconds that the record store is complete and in the format the profile needs; if a file is
+missing or cut short it says which, and after a download that stopped part way the same `hf download` fetches only
+what is missing.
+
+**Upgrading from 1.7:** pull; nothing to download or build. If you built the model data yourself, the engine keeps
+reading the experts in GPU memory from the official checkpoint while `NATIVE` is set in `config.env`. To get its
+1.56 TB back, delete it and take the `NATIVE` line out (see below).
+
+<details>
+<summary>Building the model data yourself from the official checkpoint</summary>
+
+The stripped copy and the record store can also be built from Moonshot's checkpoint (`moonshotai/Kimi-K3.1-Pro`,
+1.56 TB), with the same result as the download. It takes a few hours, bound by the drive, and about 3.1 TB of the drive
+at the peak: the checkpoint beside what is built from it.
+
+```bash
+# in config.env: NATIVE=<the official checkpoint>, and MODEL and HI2_DIR where the results should go
+docker build -t derpk31pro-runner tools/runner/docker
+engine/store/run_kstrip.sh                         # the stripped copy, 116 GB
+engine/store/run_build_store.sh --format hi2-k2    # the record store, 1.47 TB
+```
+
+Afterwards the checkpoint can be deleted: take the `NATIVE` line out of `config.env`, and the engine rebuilds the
+experts in GPU memory from the record store. While `NATIVE` is set, it reads them from the checkpoint instead, the same
+bits. Measuring KLD ([below](#measuring-kld)) runs the official model and needs the checkpoint.
+
+| setting | 1.8 | what it does |
+|---|---|---|
+| `NATIVE` | unset | the official checkpoint. Set: the experts in GPU memory are read from it, as up to 1.7. Unset: they are rebuilt from the record store |
+| `K31_EXACT_SRC` | unset | `store`: rebuilt from the record store even with `NATIVE` set (the checkpoint is then neither mounted nor read); `native`: read from the checkpoint (refused without `NATIVE`); unset: `native` when `NATIVE` is set, else `store` |
+
+How the rebuilt experts were checked against the official checkpoint: 2,190 experts over all 92 expert layers (the
+ones a profile starts with in GPU memory and the ones it stages), and the 28 whose 2-bit copies carry exact scale
+exceptions, through vLLM's own loader on the CPU (`engine/tests/check_exact_src_cpu.py`): equal, byte for byte. With
+the record store as the source, the start-up self-check compares the first expert layer's rows with their records and
+checks the expert kernel against float32 formulas on weights rebuilt from the records, as it does on the checkpoint's.
+
+</details>
 
 **Upgrading from 1.3:** pull and run `./build.sh` (the int8 library changed). `fast` and `fast-nortx` now read the
 packed record store (`hi2-k2`) and the refitted average table, like `default` and `nortx`: if you have only run
@@ -837,4 +879,6 @@ Yang et al., [ECF8](https://arxiv.org/abs/2510.02676) (2025).
 
 ## License
 
-MIT (see LICENSE); third-party parts are listed in NOTICE.
+MIT (see LICENSE); third-party parts are listed in NOTICE. The model data on Hugging Face (the stripped copy and the
+record store) is derived from Moonshot AI's Kimi K3.1 Pro and comes under Moonshot's Kimi K3.1-Pro License, which is
+included with it.
