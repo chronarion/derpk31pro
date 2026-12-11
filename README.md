@@ -7,7 +7,7 @@ some of that closeness for over 100 tokens per second.
 
 **New in 1.8:** no official checkpoint needed. The model data the engine serves from, a stripped copy of the model
 and the record store that holds every expert in two 2-bit halves, is now on Hugging Face
-([chronarion/Kimi-K3.1-Pro-derpk31pro](https://huggingface.co/chronarion/Kimi-K3.1-Pro-derpk31pro), 1.59 TB): download
+([chronarion/Kimi-K3.1-Pro-derpk31pro](https://huggingface.co/chronarion/Kimi-K3.1-Pro-derpk31pro), 1.58 TB): download
 it and start. Until 1.7 you downloaded the 1.56 TB official checkpoint and built the model data from it, which took
 a few hours and about 3.1 TB of the drive at the peak, and the engine read the checkpoint again at every start. It now
 rebuilds the experts it keeps in GPU memory from the record store's two halves, which combine into Moonshot's 4-bit
@@ -116,7 +116,7 @@ with the settings `fast` had before).
 
 - A DGX Station GB300 (GB300 + Grace, 512 GB of CPU memory). The RTX PRO 6000 Blackwell is optional: the `nortx`
   profile runs on the GB300 alone, slower and less close to the official model (below).
-- One fast 4 TB NVMe drive for the model data (1.59 TB: a stripped copy of the model and the record store, which holds
+- One fast 4 TB NVMe drive for the model data (1.58 TB: a stripped copy of the model and the record store, which holds
   every expert in two 2-bit halves). Its read speed is part of the engine's speed: while decoding, the engine reads 9.4 to 10.2 GB/s from it
   (about 400 experts a second moving into GPU memory, and nearly as many 2-bit copies refreshed in CPU memory), and we
   have seen it keep the drive fully busy at 13.7 GB/s. Every number here was measured on a **WD_BLACK SN8100 4 TB**
@@ -132,7 +132,7 @@ with the settings `fast` had before).
 ## Getting started
 
 ```bash
-hf download chronarion/Kimi-K3.1-Pro-derpk31pro --local-dir /models/k31-derpk31pro     # the model data, 1.59 TB
+hf download chronarion/Kimi-K3.1-Pro-derpk31pro --local-dir /models/k31-derpk31pro     # the model data, 1.58 TB
 hf download Inferact/Kimi-K3.1-Pro-DSpark --local-dir /models/Inferact/Kimi-K3.1-Pro-DSpark
 hf download chronarion/derpk31pro-means k31-fmeans.safetensors --local-dir /models/k31-means
 cp config.example.env config.env     # its paths are the ones above; change them if your files are elsewhere
@@ -145,7 +145,7 @@ what the engine serves from: `stripped/`, every tensor of the model except its r
 record store. The record store is a lossless re-encoding of Moonshot's experts: each expert's 4-bit weights are split
 into two 2-bit halves. The first half serves on its own as the 2-bit copy that CPU memory and the RTX hold; for the
 experts it keeps in GPU memory, the engine puts both halves back together into the official weights, bit for bit.
-`sha256sum -c MANIFEST.sha256` in the download's folder checks the files (it reads all 1.59 TB once). At every start
+`sha256sum -c MANIFEST.sha256` in the download's folder checks the files (it reads all 1.58 TB once). At every start
 the engine checks in milliseconds that the record store is complete and in the format the profile needs; if a file is
 missing or cut short it says which, and after a download that stopped part way the same `hf download` fetches only
 what is missing.
@@ -164,7 +164,7 @@ at the peak: the checkpoint beside what is built from it.
 ```bash
 # in config.env: NATIVE=<the official checkpoint>, and MODEL and HI2_DIR where the results should go
 docker build -t derpk31pro-runner tools/runner/docker
-engine/store/run_kstrip.sh                         # the stripped copy, 116 GB
+engine/store/run_kstrip.sh                         # the stripped copy, 115 GB
 engine/store/run_build_store.sh --format hi2-k2    # the record store, 1.47 TB
 ```
 
