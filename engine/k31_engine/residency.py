@@ -975,7 +975,13 @@ class Residency:
         self.fcredit[cl] = np.minimum(self.fcredit[cl], np.where(np.isin(ar, do), self.fcredit[cl], 1.0))
 
     def _write(self, table, upd, main):
-        """One indexed write of (layer, expert, value) triples into a pooled device table, from a pinned ring."""
+        """One indexed write of (layer, expert, value) triples into a pooled device table, from a pinned ring. Each entry
+        goes once, with its last value: a tick can give one expert two (a refill lands and its record is replaced, a band
+        entry is acknowledged and replaced, a failed read gives a row back and it is taken again), and an indexed write
+        that names an entry twice leaves either one. With the first, the map would go on naming a place that another
+        expert's weights move into."""
+        last = {(int(j), int(e)): v for j, e, v in upd}
+        upd = [(j, e, v) for (j, e), v in last.items()]
         k = self.upd_head % len(self.upd_pin)
         pin, ev_used = self.upd_pin[k], self.upd_ev[k]
         if ev_used is not None and not ev_used.query():
@@ -988,6 +994,8 @@ class Residency:
         ev.record(main)
         self.upd_ev[k] = ev
         self.upd_head += 1
+        if n < len(upd):                                 # more than a pinned buffer holds: in pieces
+            self._write(table, upd[n:], main)
 
     def _bank_swaps(self, scores, bupd, bjobs) -> None:
         """At most one refill per layer with bank credit: the strongest-scored expert that is neither resident nor
