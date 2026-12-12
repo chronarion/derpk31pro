@@ -129,6 +129,9 @@ with the settings `fast` had before).
 - The model data and the DSpark drafter (`Inferact/Kimi-K3.1-Pro-DSpark`), both on Hugging Face. The official
   checkpoint (`moonshotai/Kimi-K3.1-Pro`) is needed only to build the model data yourself or to measure KLD.
 
+Two DGX Stations joined by a ConnectX-8 cable? [derpk31duo](https://github.com/chronarion/derpk31duo) serves the same
+model on both together, from the same model files.
+
 ## Getting started
 
 ```bash
