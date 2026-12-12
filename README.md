@@ -5,15 +5,20 @@ answered right (average of three runs; Moonshot reports 94.2%, 186.5 of 198), at
 conversation and 111 for four at once, reading prompts at 3,200 to 4,100 tokens per second. A `fast` profile trades
 some of that closeness for over 100 tokens per second.
 
-**New in 1.8:** no official checkpoint needed. The model data the engine serves from, a stripped copy of the model
-and the record store that holds every expert in two 2-bit halves, is now on Hugging Face
-([chronarion/Kimi-K3.1-Pro-derpk31pro](https://huggingface.co/chronarion/Kimi-K3.1-Pro-derpk31pro), 1.58 TB): download
-it and start. Until 1.7 you downloaded the 1.56 TB official checkpoint and built the model data from it, which took
-a few hours and about 3.1 TB of the drive at the peak, and the engine read the checkpoint again at every start. It now
-rebuilds the experts it keeps in GPU memory from the record store's two halves, which combine into Moonshot's 4-bit
-weights exactly: every expert is computed from the same bits as before, so the model it serves is unchanged. If you
-built the model data yourself, you can delete the official checkpoint (see [Getting started](#getting-started)).
-Upgrading: pull; nothing to download or build.
+**New in 1.9:** images, and a fix for wrong weights.
+
+- **Images** (off by default): with `VISION=1` the engine loads Kimi K3.1 Pro's vision tower, and requests can carry
+  images ([Images](#images-off-by-default)). They stay off by default because on one station they take memory from
+  conversations: the longest one goes from 262,144 tokens to 229,376.
+- **A fix for wrong weights** ([issue #2](https://github.com/chronarion/derpk31pro/issues/2)): one tick of the
+  engine's bookkeeping could give an expert two places in GPU memory, and the GPU kept either one; when it kept the
+  older one, the expert was computed from another expert's weights until it next moved. Each expert now gets one place
+  per tick. Measured in one session on one station, with and without the fix, it made no measurable difference to
+  KLD: on fixed text 0.0418 with it and 0.0408 without (paired over the 32 sequences, 1.024 times, 95% interval 0.967
+  to 1.096), on the long prompts 0.0465 and 0.0481. Every earlier version has the fault, and the closeness numbers
+  below that predate 1.9 include it.
+
+Upgrading from 1.8: pull; nothing to download or build.
 
 Notes on earlier versions are in the [release notes](https://github.com/chronarion/derpk31pro/releases).
 
@@ -56,12 +61,22 @@ with the settings `fast` had before).
 
 | how close (lower is closer) | writing its own answers: distance from the official model, 1 / 4 conversations at once | near-impossible tokens per 1,000 (4 at once) | confident mistakes per 1,000 (4 at once) | long answers stuck in a loop (4 at once) | KLD on fixed text, 32 / 512 samples (1 at a time) |
 |---|---|---|---|---|---|
-| `default` | 0.082 / 0.094 | 1.24 | 0.66 | 0 of 72 | 0.0452 / not measured yet, expected below `fast`'s 0.0619 |
+| `default` | 0.082 / 0.094 | 1.24 | 0.66 | 0 of 72 | 0.0418 (1.9, 12-12; 1.8 as released: 0.0452) / not measured yet, expected below `fast`'s 0.0619 |
 | `nortx` | 0.109 / 0.122 | 2.06 | 0.99 | 0 of 72 | 0.0598 (1.0: 0.0616) / not measured yet, expected below `fast-nortx`'s 0.0756 |
 | `fast` | 0.101 / 0.105 (science questions only) | 1.90 (science questions only) | not measured | not measured | 0.0896 / 0.0619 |
 | `fast-nortx` | 0.118 / 0.121 (science questions only) | 2.39 (science questions only) | not measured | not measured | 0.1006 / 0.0756 |
 | the official model, for scale | 0.003 | under 0.01 on science questions, up to 0.8 on chat | 0 | | 0 / 0 |
 
+- **What 1.9 measured** (12-12, `default`, on a DGX Station whose record store sat on its RAID1 root drive, two
+  Micron 4600: the engine read 9.8 to 10.3 GB/s from it while decoding, as from the SN8100 the other numbers used):
+  KLD on fixed text 0.0418 (32 sequences, generated rows; top-1 agreement 94.43%), and over the last 4,097 tokens of
+  six 32,768-token sequences 0.0465 (0.0356 on the decoded rows, 0.0599 on the generated rows inside the prompts),
+  with the KLD harness run as [derpk31duo](https://github.com/chronarion/derpk31duo) runs it, so the two projects'
+  numbers compare. The same engine without 1.9's fix, in the same session: 0.0408 and 0.0481, no measurable
+  difference (paired over the 32 sequences, 1.024 times, 95% interval 0.967 to 1.096). 1.8 read 0.0452 when it was
+  released (11-21, on the SN8100); with 1.8's code reading 0.0408 here, the difference comes from the session, not the
+  fix. Images: see [Images](#images-off-by-default). Speed was not measured again: 1.9 changes nothing on the text
+  path.
 - **What 1.7 re-measured** (1.7 alone; its cost against 1.6 is the development measurement in [Room for several long
   conversations](#room-for-several-long-conversations)): `default` decodes 76.4 / 108.8 / 131.4 tokens/s at 1 / 2 / 4
   conversations (32.83 / 43.94 / 52.85 engine steps per second, 2 runs each) and reads prompts at 3,830 / 4,066 tokens/s
@@ -120,11 +135,12 @@ with the settings `fast` had before).
   every expert in two 2-bit halves). Its read speed is part of the engine's speed: while decoding, the engine reads 9.4 to 10.2 GB/s from it
   (about 400 experts a second moving into GPU memory, and nearly as many 2-bit copies refreshed in CPU memory), and we
   have seen it keep the drive fully busy at 13.7 GB/s. Every number here was measured on a **WD_BLACK SN8100 4 TB**
-  (PCIe Gen5 x4, 14 GB/s rated read). A Gen4 drive (about 7 GB/s) still works, but the experts follow the
-  conversation more slowly, so expect lower speed and higher KLD; we have not measured how much. The drive should be
-  a local NVMe drive, not a network share or a RAID of slower disks. No tuning of the drive or of Linux is needed:
-  at every start the engine checks how fast the drive reads (a few seconds at most) and says in its log if it is slow
-  and what the likely cause is ([below](#if-the-log-warns-about-the-model-drive)).
+  (PCIe Gen5 x4, 14 GB/s rated read), except 1.9's, whose record store sat on a RAID1 root drive of two Micron 4600
+  (the engine read 9.8 to 10.3 GB/s from it while decoding). A Gen4 drive (about 7 GB/s) still works, but the experts
+  follow the conversation more slowly, so expect lower speed and higher KLD; we have not measured how much. The drive
+  should be a local NVMe drive, not a network share or a RAID of slower disks. No tuning of the drive or of Linux is
+  needed: at every start the engine checks how fast the drive reads (a few seconds at most) and says in its log if it
+  is slow and what the likely cause is ([below](#if-the-log-warns-about-the-model-drive)).
 - Docker with the NVIDIA Container Toolkit (CDI device names), and the `vllm/vllm-openai:kimi-k31` image.
 - The model data and the DSpark drafter (`Inferact/Kimi-K3.1-Pro-DSpark`), both on Hugging Face. The official
   checkpoint (`moonshotai/Kimi-K3.1-Pro`) is needed only to build the model data yourself or to measure KLD.
@@ -882,6 +898,8 @@ derpk31pro builds on:
 - vLLM's CPU offload connector (`SimpleCPUOffloadConnector`), which keeps conversations' context in CPU memory (1.6).
 - vLLM's RecoverSSM path for Kimi's linear-attention layers (`--use-replayssm`), which keeps one saved state per
   conversation (1.7).
+- vLLM's support for Kimi K3.1 Pro's vision tower (its image processing and the encoder's attention kernels), which
+  images run on (1.9).
 
 Papers behind what ships:
 
@@ -909,6 +927,10 @@ Papers behind what ships:
   Models](https://arxiv.org/abs/2408.15237); Liou et al., [ReplaySSM: Cache SSM Inputs, Not
   State](https://arxiv.org/abs/2610.13778), whose name vLLM's option carries; and the model's report, Kimi Team,
   [Kimi K3: Open Frontier Intelligence](https://arxiv.org/abs/2607.24653).
+- Images at their own size and shape (1.9): Kimi Team, [Kimi-VL Technical Report](https://arxiv.org/abs/2504.07491),
+  which introduced MoonViT, the encoder Kimi K3.1's vision tower builds on; Dehghani et al., [Patch n' Pack: NaViT, a
+  Vision Transformer for any Aspect Ratio and Resolution](https://arxiv.org/abs/2307.06304), whose packing of images at
+  their own resolution MoonViT adopts.
 
 Related work on keeping a conversation's context between its turns, found after the store was built (not used for
 it): Gao et al., [Cost-Efficient Large Language Model Serving for Multi-turn Conversations with
