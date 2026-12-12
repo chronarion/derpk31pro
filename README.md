@@ -207,6 +207,8 @@ stops instead of copying). Since 1.4 every profile needs the converted store.
 Without an RTX PRO 6000, start the `nortx` profile instead: `engine/k31.sh up nortx`. For more speed and less
 closeness, start `fast` (or `fast-nortx`): the same tiers with a policy that stages fewer picks. The first start takes
 several minutes: it reads the resident experts and up to 418 GB of 2-bit records into memory and compiles kernels.
+After a fresh install, the first prompts of each new length also compile GPU kernels (text or images; they are kept in
+`STATE`, once per install): the first minutes of use are slower.
 `engine/k31.sh down` stops it; `engine/k31.sh logs` shows the log.
 
 <details>
@@ -421,6 +423,51 @@ four of 240K. A restart empties the store.
 
 `k31_engine/kvtier.py` describes what the engine adds to vLLM's connector (among it a fix for prompts whose length
 is a multiple of 64, whose last piece vLLM did not copy).
+
+</details>
+
+### Images (off by default)
+
+Kimi K3.1 Pro reads images: its vision tower (0.83 GiB) comes with the stripped checkpoint. The engine starts
+without it unless `VISION=1` is set (in `config.env` or the environment): `VISION=1 engine/k31.sh up`. Images stay off
+by default because on one station they cost room: the longest conversation goes from 262,144 to 229,376 tokens, memory
+that otherwise holds conversations. The vision tower then runs in BF16, as the checkpoint has it: the 8-bit forms of
+the other layers leave it out. Requests carry images the OpenAI way, as `image_url` parts holding an `https` link or a
+`data:` URL:
+
+```bash
+curl -s http://127.0.0.1:8113/v1/chat/completions -H 'Content-Type: application/json' -d '{"model": "kimi-k3.1-pro",
+  "messages": [{"role": "user", "content": [{"type": "text", "text": "What does this chart show?"},
+    {"type": "image_url", "image_url": {"url": "https://example.com/chart.png"}}]}]}'
+```
+
+vLLM reads and resizes each image, and the vision encoder runs on the GB300 before the step that reads the image's
+tokens. The vision tower, the encoder at its largest image and the encoded images waiting for their step take
+`VISION_GB` of GPU memory from the keys and values: 2 GiB by default (measured: 1.30 GiB, the 0.83 GiB tower and what
+the encoder keeps from its largest image). With the profiles' 16 GiB that leaves room for one conversation of 229,376
+tokens instead of 262,144, and the engine lowers `MAXLEN` to that. Each step then hands the model its inputs as vectors
+worked out just before it (vLLM's way for models that read images); text answers come as fast as without (measured
+with `fast`: 89 to 94 tokens a second for one conversation, the same as with images off). `tools/vision/vtest.py` sends
+ten image requests whose answers it can check: all ten right on a DGX Station GB300.
+
+With images on, the start sends three image requests before it says it is ready: one image, two in one request, and
+one of 4000x3000. The first prompts of each new length compile GPU kernels, once per install (see
+[Getting started](#getting-started)), and image requests often come in lengths that text had not met: on a fresh
+install, before this warm-up existed, the first image requests took 24 to 169 s. The warm-up moves that time into the
+first start. Measured on 12-12 (`default`, the record store on a RAID1 root drive, a start whose kernels earlier starts
+had compiled): the warm-up took 13 s; `vtest.py` then answered all ten right in 1.3 to 5.4 s each, and again in 0.2 to
+2.1 s; four requests sent at once, each with its own 4000x3000 image, were all answered in 32 s, with 8.5 GiB of GPU
+memory still free at the peak.
+
+<details>
+<summary>Settings</summary>
+
+| Setting | Default | What it does |
+|---|---|---|
+| `VISION` | `0` | `1`: images in requests, and three warm-up requests with images before the server is ready. `0` or unset: text only (`--language-model-only`), the server starts exactly as before |
+| `VISION_GB` | `2` | GiB of GPU memory taken from `KV_BYTES` for the vision tower and its encoder (measured: 1.30 GiB; 2 GiB are 32,768 tokens). `MAXLEN` shrinks to what the rest holds (16 GiB hold 262,144 tokens) |
+| `VISION_IMAGES` | `8` | images a request at most |
+| `VISION_PATCHES` | the model's own, 65,536 | at most this many 14-pixel squares an image (four make one token: up to 16,384 tokens an image); larger images are scaled down |
 
 </details>
 

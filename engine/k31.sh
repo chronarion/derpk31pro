@@ -12,7 +12,7 @@ D=$(cd "$(dirname "$0")" && pwd)
 REPO=$(cd "$D/.." && pwd)
 # Settings passed in the environment win over config.env and the profile (every variable can be overridden from the
 # environment): snapshot them before sourcing, re-apply after
-_caller=$(export -p | grep -E '^declare -x (K31_[A-Z0-9_]*|DRAFT|DRAFT_FINAL|DRAFTS|DRAFT_REJECT|SPEC_EXTRA|KV_BYTES|MAXLEN|MAX_SEQS|MAX_BATCHED|GPU_UTIL|CPUS|BAND_CPUS|MEM_LIMIT|MEGAMOE_FORK|GEN_DEFAULTS|PREFIX_UNIT|ALLOC_CONF|HI2_DIR|KV_HOST_GB|KDA_RECOVER)=' || true)
+_caller=$(export -p | grep -E '^declare -x (K31_[A-Z0-9_]*|DRAFT|DRAFT_FINAL|DRAFTS|DRAFT_REJECT|SPEC_EXTRA|KV_BYTES|MAXLEN|MAX_SEQS|MAX_BATCHED|GPU_UTIL|CPUS|BAND_CPUS|MEM_LIMIT|MEGAMOE_FORK|GEN_DEFAULTS|PREFIX_UNIT|ALLOC_CONF|HI2_DIR|KV_HOST_GB|KDA_RECOVER|VISION|VISION_GB|VISION_IMAGES|VISION_PATCHES)=' || true)
 [ -f "$REPO/config.env" ] && . "$REPO/config.env"
 PROFILE=${2:-default}
 [ -f "$D/profiles/$PROFILE.env" ] && . "$D/profiles/$PROFILE.env"
@@ -62,6 +62,42 @@ GB=${GB:-$(gpu_uuid GB300)}
 PORT=${PORT:-8113}
 NAME=${NAME:-derpk31pro}
 MAXLEN=${MAXLEN:-65536}
+# VISION=1 (off by default, README "Images"): images in prompts. The vision tower and its projector (168 tensors,
+# 0.83 GiB, already in the stripped checkpoint) are loaded and vLLM's own image path runs: the API server reads and
+# resizes each image, the encoder runs on the GB300 before the step that reads the image's tokens, and every step passes
+# the model embeddings instead of token ids. The tower, the encoder's peak and its cache take VISION_GB GiB (default 2;
+# measured 1.30 GiB)
+# of GPU memory from the keys and values (KV_BYTES; MAXLEN shrinks with it when one request no longer fits: 16 GiB hold
+# 262,144 tokens); VISION_IMAGES (default 8) images per request at most; VISION_PATCHES: at most this many 14-pixel
+# patches an image (the model's own limit, 65,536: up to 16,384 tokens; larger images are scaled down). Unset or 0:
+# --language-model-only, as before.
+VISION=${VISION:-0}
+VISION_ARGS=()
+case "$VISION" in
+  0|"") VISION_ARGS=(--language-model-only) ;;
+  1)
+    VISION_GB=${VISION_GB:-2} VISION_IMAGES=${VISION_IMAGES:-8}
+    [[ "$VISION_GB" =~ ^[0-9]+$ ]] && [[ "$VISION_IMAGES" =~ ^[1-9][0-9]*$ ]] \
+      || { echo "VISION_GB=$VISION_GB (whole GiB) and VISION_IMAGES=$VISION_IMAGES (1 or more): whole numbers"; exit 1; }
+    if [ -n "${KV_BYTES:-}" ]; then
+      KV_BYTES=$(( KV_BYTES - (VISION_GB << 30) ))
+      [ "$KV_BYTES" -ge $((4 << 30)) ] || { echo "VISION_GB=$VISION_GB leaves $((KV_BYTES >> 20)) MiB of KV_BYTES: too little"; exit 1; }
+      _fit=$(( (KV_BYTES >> 20) * 16 / 16384 * 16384 ))
+      [ "$MAXLEN" -gt "$_fit" ] && MAXLEN=$_fit
+    fi
+    VISION_ARGS=(--limit-mm-per-prompt "{\"image\":$VISION_IMAGES}")
+    # the vision tower and its projector stay in BF16, as the checkpoint has them: the online FP8 of the other linear
+    # layers (QUANT) leaves them out (the projector casts its input to its weights' type, and FP8 kernels take BF16 input)
+    QUANT_CONFIG=$(python3 -I -c 'import json, sys
+c = json.loads(sys.argv[1] or "{}")
+c["ignore"] = list(dict.fromkeys(list(c.get("ignore") or []) + ["vision_tower.*", "mm_projector.*"]))
+print(json.dumps(c, separators=(",", ":")))' "${QUANT_CONFIG:-}") || { echo "QUANT_CONFIG=${QUANT_CONFIG:-}: not JSON"; exit 1; }
+    if [ -n "${VISION_PATCHES:-}" ]; then
+      [[ "$VISION_PATCHES" =~ ^[1-9][0-9]*$ ]] || { echo "VISION_PATCHES=$VISION_PATCHES: a whole number of patches"; exit 1; }
+      VISION_PREP=$STATE/vision/preprocessor_config.json   # (the checkpoint's own, with the limit changed; mounted over it)
+    fi ;;
+  *) echo "VISION=$VISION: 1 (images in prompts) or 0 (text only, the default)"; exit 1 ;;
+esac
 log() { echo "[k31 $(date +%T)] $*"; }
 # KV_HOST_GB (since 1.6 on by default): a second level of the prefix cache in host memory (k31_engine/kvtier.py, vLLM's
 # SimpleCPUOffloadConnector). Conversations that GPU memory no longer holds are copied back from it instead of being
@@ -150,6 +186,50 @@ except Exception as e:
   log "RecoverSSM: warm-up requests answered in $(( $(date +%s) - t0 )) s (the commit kernels are compiled)"
   _rl=$(docker logs $NAME 2>&1 | grep -aE "KDA RecoverSSM (verify and commit|verify records)" | head -2 | sed 's/^.*\] //' | tr '\n' ' ')
   [ -n "$_rl" ] && log "$_rl"
+  return 0
+}
+vision_warmup() {
+  # VISION=1: the first prompt of a new size compiles the expert kernels for that size (DeepGEMM's MegaMoE, one per
+  # layer; they are kept in STATE, so this happens once per install), and image requests often come in sizes that text
+  # had not met: in our tests the first image request took 29 s, the first with two images 169 s, the first image of
+  # 4000x3000 24 s. Three requests before "ready" take that time instead of the first users: one image of 448x448, two
+  # images in one request, one image of 4000x3000 (each a plain-colour PNG, 2 tokens answered); on later starts they
+  # take seconds. A failed request stops the start.
+  local t0=$(date +%s) t1 f r w=$STATE/vision/warmup took=""
+  mkdir -p $w
+  python3 -I - "$w" <<'EOF' || { log "images: could not write the warm-up requests in $w"; return 1; }
+import base64, json, struct, sys, zlib
+def png(w, h, rgb):
+    def chunk(t, d):
+        return struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d))
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress((b"\0" + bytes(rgb) * w) * h)) + chunk(b"IEND", b""))
+def image(w, h, rgb):
+    return {"type": "image_url", "image_url": {"url": "data:image/png;base64," + base64.b64encode(png(w, h, rgb)).decode()}}
+for name, images in (("one", [image(448, 448, (200, 40, 40))]),
+                     ("two", [image(448, 448, (40, 160, 40)), image(320, 240, (40, 40, 200))]),
+                     ("large", [image(4000, 3000, (240, 240, 230))])):
+    with open(f"{sys.argv[1]}/{name}.json", "w") as f:
+        json.dump({"model": "kimi-k3.1-pro", "max_tokens": 2, "temperature": 0, "reasoning_effort": "none",
+                   "messages": [{"role": "user", "content": images + [{"type": "text", "text": "Which colours? One word each."}]}]}, f)
+EOF
+  for f in one $([ "$VISION_IMAGES" -ge 2 ] && echo two) large; do     # (VISION_IMAGES=1: vLLM refuses two)
+    t1=$(date +%s)
+    r=$(curl -s -m 900 http://127.0.0.1:$PORT/v1/chat/completions -H 'Content-Type: application/json' -d @$w/$f.json \
+      | python3 -I -c 'import json, sys
+try:
+    d = json.load(sys.stdin)
+    if not d.get("choices"):
+        print("no answer: " + json.dumps(d)[:200])
+    else:
+        ok = d["choices"][0].get("finish_reason") and d.get("usage", {}).get("prompt_tokens", 0) > 64
+        print("ok" if ok else "no image in the answer: " + json.dumps(d)[:200])
+except Exception as e:
+    print(f"no answer: {type(e).__name__}")')
+    [ "$r" = ok ] || { log "images: the warm-up request ($f) failed: $r; the server is left running for its log"; return 1; }
+    took="$took${took:+, }$f $(( $(date +%s) - t1 )) s"
+  done
+  log "images: warm-up requests answered in $(( $(date +%s) - t0 )) s ($took)"
   return 0
 }
 up() {
@@ -282,11 +362,22 @@ up() {
       fi ;;
   esac
   band_up || { log "the band sidecar did not start"; return 1; }
+  if [ "$VISION" = 1 ]; then
+    if [ -n "${VISION_PREP:-}" ]; then                 # the checkpoint's image settings with the patch limit changed
+      mkdir -p "$(dirname "$VISION_PREP")"
+      python3 -I -c 'import json, sys
+c = json.load(open(sys.argv[1]))
+c["media_proc_cfg"]["in_patch_limit"] = int(sys.argv[2])
+json.dump(c, open(sys.argv[3], "w"), indent=2)' "$MODEL/preprocessor_config.json" "$VISION_PATCHES" "$VISION_PREP" \
+        || { log "VISION_PATCHES: cannot read $MODEL/preprocessor_config.json"; return 1; }
+    fi
+    log "images on (VISION=1): up to $VISION_IMAGES a request${VISION_PATCHES:+, $VISION_PATCHES patches an image at most}; ${VISION_GB} GiB of GPU memory for the vision tower and its encoder, taken from the keys and values (KV_BYTES ${KV_BYTES:-unset}${KV_BYTES:+, MAXLEN $MAXLEN})"
+  fi
   log "starting: profile $PROFILE, model $MODEL, mode ${K31_MODE:-hbm}, port $PORT"
   docker run -d --name $NAME --restart no --device nvidia.com/gpu=$GB --ipc host --network host \
     --cap-add SYS_NICE --cap-add IPC_LOCK --ulimit memlock=-1 --ulimit stack=67108864 --ulimit core=0 \
     --security-opt label=disable ${ENGINE_MEM:+--memory $ENGINE_MEM} ${CPUS:+--cpuset-cpus $CPUS} \
-    -v $MODEL:/model:ro ${NATIVE:+-v $NATIVE:/native:ro} -v $D:/engine:ro ${DRAFTS:+-v $DRAFT:/draft:ro} -v ${RANK_DIR:-$REPO/tools/runner/universes}:/rank:ro \
+    -v $MODEL:/model:ro ${VISION_PREP:+-v $VISION_PREP:/model/preprocessor_config.json:ro} ${NATIVE:+-v $NATIVE:/native:ro} -v $D:/engine:ro ${DRAFTS:+-v $DRAFT:/draft:ro} -v ${RANK_DIR:-$REPO/tools/runner/universes}:/rank:ro \
     -v $STATE/vllm:/root/.cache/vllm -v $STATE/flashinfer:/root/.cache/flashinfer -v $STATE/triton:/root/.triton \
     -v $STATE/dg:/root/.deep_gemm -v $STATE/nv:/root/.nv -v $STATE/torch_ext:/torch_ext -e TORCH_EXTENSIONS_DIR=/torch_ext \
     -v $KLD_DIR:/kl ${MEANS_DIR:+-v $MEANS_DIR:/means:ro} -v $HI2_DIR:/hi2:ro -e K31_HI2=/hi2 -e K31_BANK=${K31_BANK:-300} -e K31_STRONG=${K31_STRONG:-3} \
@@ -301,7 +392,7 @@ up() {
     ${K31_KV_HOST:+-e VLLM_USE_SIMPLE_KV_OFFLOAD=1} \
     $(env | grep -o "^K31_[A-Z0-9_]*" | grep -vxE "K31_(MODE|NATIVE|RANK|HBM|ROWMAP|HI2|BANK|STRONG|PROMOTE|HALFLIFE|DG_SMS|MERGE_BLOCKS|TIMING)" | sed "s/^/-e /" | tr "\n" " ") \
     --entrypoint /usr/bin/numactl $IMG --membind=0 \
-    vllm serve /model --served-model-name kimi-k3.1-pro derpk31pro --trust-remote-code --language-model-only \
+    vllm serve /model --served-model-name kimi-k3.1-pro derpk31pro --trust-remote-code "${VISION_ARGS[@]}" \
     --tensor-parallel-size 1 --moe-backend deep_gemm_mega_moe --enable-expert-parallel \
     --quantization ${QUANT:-fp8_per_block} ${QUANT_CONFIG:+--quantization-config "$QUANT_CONFIG"} --kv-cache-dtype ${KV_DTYPE:-fp8} \
     --gpu-memory-utilization ${GPU_UTIL:-0.92} ${KV_BYTES:+--kv-cache-memory-bytes $KV_BYTES} \
@@ -314,6 +405,7 @@ up() {
   for i in $(seq 1 360); do
     if [ "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:$PORT/health)" = 200 ]; then
       if [ "$RECOVER_ON" = 1 ]; then recover_warmup || return 1; fi
+      if [ "$VISION" = 1 ]; then vision_warmup || return 1; fi
       log "ready on :$PORT after $((i * 10)) s"
       if [ -n "${K31_KV_HOST:-}" ]; then     # what the store got (the engine's own line)
         _kvl=$(docker logs $NAME 2>&1 | grep -aE "K31_KV_HOST (KV store in host memory|the KV store in host memory is off)" | tail -1)
