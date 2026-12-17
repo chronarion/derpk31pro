@@ -609,6 +609,15 @@ BAND_EAGER_TIMEOUT_US = float(os.environ.get("K31_BAND_EAGER_TIMEOUT_US", "5000"
 BAND_BULK = os.environ.get("K31_BAND_BULK", "0") == "1"
 BAND_BULK_MIN = int(os.environ.get("K31_BAND_BULK_MIN", "48"))
 _BULK: list = [None]
+# K31_BAND_IDLE_S=S (> 0; 0 = off): once start-up is over and no step has begun or ended for S seconds, a thread parks
+# the sidecar's service kernel with the bulk switch (band.Bulk.park_if), so an idle RTX stops spinning. With
+# K31_BAND_BULK=0 the switch is still set up (the sidecar's bulk segment, a few rows), for these parks only: prompt
+# steps then never park it. Every step already calls set_mode first, and a step's set_mode(False) restarts the kernel
+# and waits for the acknowledgement (~0.2 ms) before its calls go out, as after every bulk prompt chunk. The step's
+# start is stamped before set_mode and the park holds set_mode's lock, so a step that begins while the park runs
+# waits for it and then restarts the kernel.
+BAND_IDLE_S = float(os.environ.get("K31_BAND_IDLE_S", "0") or 0)
+_LAST_STEP: list = [time.time()]                            # time.time() at the last step's start or end
 BAND_WAIT_S = float(os.environ.get("K31_BAND_WAIT_S", "1200"))            # bind waits this long for the sidecar
 BAND_FUSED = os.environ.get("K31_BAND_FUSED", "1") == "1"   # 2 launches per call (rtxband_fused.cu) instead of 6
 # K31_BAND_SIDE=1: the band send (plan + MXFP8 rows + mailbox release) on its own side stream forked after the router,
@@ -1759,13 +1768,17 @@ def _bind_band(dev) -> None:
     if band.BAND_PRIOR:
         _bind_prior()
     _BAND["stats"] = torch.zeros((max(LAYERS) + 1, 3), dtype=torch.int32, device=dev)
-    if BAND_BULK:
+    if BAND_BULK or BAND_IDLE_S > 0:
         if not os.path.exists(BAND + ".bulk"):
-            raise RuntimeError(f"K31_BAND_BULK=1: no {BAND}.bulk (the sidecar needs K31_BAND_BULK=1 too)")
+            raise RuntimeError(f"K31_BAND_BULK=1 or K31_BAND_IDLE_S: no {BAND}.bulk (the sidecar needs the same "
+                               f"K31_BAND_BULK and K31_BAND_IDLE_S)")
         _BULK[0] = band.Bulk(os.path.join(os.path.dirname(BAND_LIB), "libbandbulk.so"),
                              os.path.join(os.path.dirname(BAND_LIB), "libbandhost.so"), BAND + ".bulk", dev)
-        _LOG(f"band bulk requests: {BAND}.bulk, up to {_BULK[0].max_rows} rows, for prompt steps of more than "
-             f"{BAND_BULK_MIN} rows")
+        if BAND_BULK:
+            _LOG(f"band bulk requests: {BAND}.bulk, up to {_BULK[0].max_rows} rows, for prompt steps of more than "
+                 f"{BAND_BULK_MIN} rows")
+        else:
+            _LOG(f"band bulk switch: {BAND}.bulk, for idle parks only (K31_BAND_IDLE_S; K31_BAND_BULK=0)")
     _BAND["eager_call"] = torch.zeros(band.CALL_INTS, dtype=torch.int32, device=dev)
     _BAND["eager_args"] = gb.args(_BAND["eager_call"], BAND_EAGER_TIMEOUT_US)
     n = 0
@@ -2065,6 +2078,7 @@ def _patch_runner(module) -> None:
     eager = [False]
 
     def execute_model(self, *args, **kwargs):
+        _LAST_STEP[0] = time.time()                              # K31_BAND_IDLE_S: before this step's set_mode
         so = args[0] if args else kwargs.get("scheduler_output")
         ntok = getattr(so, "total_num_scheduled_tokens", 1) or 1
         if rewarm and _RES and eager[0] and ntok <= 16 and not _RES[0].hold:   # the first decode step after prompts
@@ -2077,7 +2091,7 @@ def _patch_runner(module) -> None:
             eager[0] = True
         _flags.refresh()                                         # runtime flags (flags.py) for this step
         if _BULK[0] is not None:                                 # park the band's service kernel for prompt steps
-            _BULK[0].set_mode(ntok > BAND_BULK_MIN and _flags.on("K31_BAND_BULK", "1"))
+            _BULK[0].set_mode(BAND_BULK and ntok > BAND_BULK_MIN and _flags.on("K31_BAND_BULK", "1"))
         if MEM_PEAK:
             from . import mempeak
             mempeak.step_begin(ntok)
@@ -2108,6 +2122,7 @@ def _patch_runner(module) -> None:
         finally:
             _IN_EXEC[0] = False
             _SPLIT["decode"] = False
+            _LAST_STEP[0] = time.time()
         if MEM_PEAK:
             mempeak.step_end()
         if prof is not None:
@@ -2787,6 +2802,36 @@ def _patch_gate(module) -> None:
     _LOG("router gate: decode-size calls by w8a16.linear16 (split-K, float32 logits)")
 
 
+def _band_idle_start() -> None:
+    """K31_BAND_IDLE_S: the thread that parks the RTX band's service kernel while no step runs (from the end of
+    start-up on: the warm-up steps and graph capture never meet a kernel parked this way)."""
+    if BAND_IDLE_S <= 0 or _BULK[0] is None or _BAND.get("idle_thread") is not None:
+        return
+    import threading
+
+    def idle() -> bool:
+        return not _IN_EXEC[0] and time.time() - _LAST_STEP[0] >= BAND_IDLE_S
+
+    def loop() -> None:
+        look = min(max(BAND_IDLE_S / 4, 0.25), 5.0)
+        while True:
+            time.sleep(look)
+            b = _BULK[0]
+            try:
+                if b is not None and idle() and b.park_if(idle):
+                    if b.idle_parks <= 3 or b.idle_parks % 100 == 0:
+                        _LOG(f"band idle: no step for {BAND_IDLE_S:g} s, the RTX's service kernel parked "
+                             f"(idle park {b.idle_parks}); the next step restarts it")
+            except Exception as ex:                              # noqa: BLE001  (the next step's set_mode reports)
+                _LOG(f"band idle: park failed ({type(ex).__name__}: {ex})")
+
+    _LAST_STEP[0] = time.time()
+    t = threading.Thread(target=loop, name="k31-band-idle", daemon=True)
+    _BAND["idle_thread"] = t
+    t.start()
+    _LOG(f"band idle: the RTX's service kernel parks after {BAND_IDLE_S:g} s without a step (K31_BAND_IDLE_S)")
+
+
 def _patch_worker(module) -> None:
     """The residency starts ticking when the worker's start-up (profile run, kernel warm-up steps, graph capture; or
     the eager path) is over: residency.start_serving, also when start-up fails part-way."""
@@ -2802,6 +2847,7 @@ def _patch_worker(module) -> None:
             if _RES:
                 _RES[0].start_serving()
                 _LOG("residency: start-up over, promotions from here on follow real requests")
+            _band_idle_start()                       # K31_BAND_IDLE_S: idle parks from here on
     compile_or_warm_up_model._k31 = True
     cls.compile_or_warm_up_model = compile_or_warm_up_model
 

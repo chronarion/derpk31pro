@@ -238,11 +238,16 @@ def main() -> int:
     # K31_BAND_BULK=1: prompt chunks send their band picks in one request per layer (band/bulk.py); the service
     # kernel is parked while the engine reads a prompt, and records that enter the band meanwhile take the launched
     # repack
+    # K31_BAND_IDLE_S > 0 with K31_BAND_BULK=0: the same switch, for the engine's idle parks only (k31_engine/hook.py),
+    # with a segment of a few rows (prompt steps never use it then)
     bulk = None
-    if os.environ.get("K31_BAND_BULK", "0") == "1":
+    bulk_req = os.environ.get("K31_BAND_BULK", "0") == "1"
+    if bulk_req or float(os.environ.get("K31_BAND_IDLE_S", "0") or 0) > 0:
         from .bulk import BulkServer
-        bulk = BulkServer(band, os.path.join(a.build, "libbandhost.so"), a.seg + ".bulk")
-        log(f"bulk requests: {a.seg}.bulk ({bulk.L['bytes'] / 2**20:.0f} MiB, up to {bulk.max_rows} rows)")
+        bulk = BulkServer(band, os.path.join(a.build, "libbandhost.so"), a.seg + ".bulk",
+                          **({} if bulk_req else {"max_rows": 16}))
+        log(f"bulk {'requests' if bulk_req else 'switch, for idle parks only'}: {a.seg}.bulk "
+            f"({bulk.L['bytes'] / 2**20:.0f} MiB, up to {bulk.max_rows} rows)")
     landing = torch.empty(HI2_REC, dtype=torch.uint8, device=band.dev) if bulk is not None else None
 
     def enter(rec_np, slot: int) -> bool:

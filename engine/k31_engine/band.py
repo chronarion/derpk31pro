@@ -13,6 +13,7 @@ import ctypes
 import mmap
 import os
 import struct
+import threading
 import time
 
 import numpy as np
@@ -589,6 +590,8 @@ class Bulk:
         self.timeout_ns = int(timeout_us * 1000)
         self.seq = (max(self.get(self.OFF_DOOR), self.get(self.OFF_DONE)) >> 24) + 1
         self.mode = self.get(self.OFF_ACK) == 1
+        self._lock = threading.Lock()
+        self.idle_parks = 0
         self.n = 0
         self.T = 0
         self.tag = 0
@@ -598,6 +601,21 @@ class Bulk:
 
     def set_mode(self, on: bool, timeout_s: float = 10.0) -> None:
         """Ask the sidecar to park (on) or restart (off) its service kernel and wait until it has."""
+        with self._lock:                                  # (park_if switches from another thread)
+            self._set_mode(on, timeout_s)
+
+    def park_if(self, idle) -> bool:
+        """K31_BAND_IDLE_S (hook.py): park the service kernel with the same switch as a prompt step's, if it runs and
+        idle() still holds once the lock is held. The next step's set_mode(False) restarts it and waits for the
+        sidecar's acknowledgement before any decode call goes out, as after every prompt: no call meets a parked RTX."""
+        with self._lock:
+            if self.mode or not idle():
+                return False
+            self._set_mode(True)
+            self.idle_parks += 1
+            return True
+
+    def _set_mode(self, on: bool, timeout_s: float = 10.0) -> None:
         if self.mode == on:
             return
         want = 1 if on else 0

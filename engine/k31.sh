@@ -16,6 +16,9 @@ _caller=$(export -p | grep -E '^declare -x (K31_[A-Z0-9_]*|DRAFT|DRAFT_FINAL|DRA
 [ -f "$REPO/config.env" ] && . "$REPO/config.env"
 PROFILE=${2:-default}
 [ -f "$D/profiles/$PROFILE.env" ] && . "$D/profiles/$PROFILE.env"
+# K31_BAND_IDLE_S (k31_engine/hook.py): the RTX band's service kernel parks after this many seconds without a step
+# (0 = never; it otherwise polls nonstop, ~100 W on an idle RTX PRO 6000)
+export K31_BAND_IDLE_S=${K31_BAND_IDLE_S:-30}
 eval "$_caller"
 # K31_POLICY (a container path, /engine/...; from the environment or the profile): its optional "env" object sets global
 # knobs that are not set yet (the environment and the profile win)
@@ -248,7 +251,7 @@ band_up() {
     --memory 24g --ulimit core=0 --ulimit memlock=-1:-1 --user $RUN_AS -e HOME=/work/home -e CUDA_MODULE_LOADING=EAGER \
     -e BAND_READAHEAD=${BAND_READAHEAD:-0} -e K31_FADV_RANDOM=${K31_FADV_RANDOM:-0} -e K31_ODIRECT=${K31_ODIRECT:-1} \
     -e K31_BAND_RING=${K31_BAND_RING:-0} \
-    -e K31_BAND_BULK=${K31_BAND_BULK:-0} -e K31_BAND_BULK_ROWS=${K31_BAND_BULK_ROWS:-4096} \
+    -e K31_BAND_BULK=${K31_BAND_BULK:-0} -e K31_BAND_BULK_ROWS=${K31_BAND_BULK_ROWS:-4096} -e K31_BAND_IDLE_S \
     --device nvidia.com/gpu=$RTX -v $REPO/sidecar:/work/code:ro -v $SIDECAR_BUILD:/work/build:ro \
     -v $STATE/band-home:/work/home -v $D:/engine:ro -v $HI2_DIR:/hi2:ro \
     -v ${RANK_DIR:-$REPO/tools/runner/universes}:/rank:ro -w /work/code ${BAND_IMG:-$IMG} -m band.sidecar \
