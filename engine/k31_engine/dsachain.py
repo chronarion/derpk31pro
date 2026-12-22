@@ -13,7 +13,8 @@ and W_UV with the gate in one kernel (vLLM's MlaValue).
 
 What changes in the numbers: the two query kernels give the same bits as the kernels they replace. The indexer's two small
 projections are int8 (wq was FP8, wkv BF16), so past 2,048 tokens of context the last of the 2,048 picked positions can
-differ; W_UV and the gate round once instead of twice.
+differ; FlashInfer scales its FP8 probabilities by parts of a row's positions, and on 56 processors a row has fewer parts;
+W_UV and the gate round once instead of twice.
 
 It takes a uniform decode step (each conversation brings 1 + DRAFTS rows) of up to K31_DSA_CHAIN_ROWS (20) rows, in a full
 CUDA graph or eager. Every other call keeps dsa_fused's path: prompt pieces, mixed steps, vLLM's breakable graphs, and every

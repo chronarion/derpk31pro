@@ -55,8 +55,10 @@ The output gate's own projection holds 96 of the 152 multiprocessors while it ru
 | with the chain | 74.9 | 84.0 | 93.6 |
 
 What changes in the numbers: the two new kernels give the bits of the kernels they replace. The index's two small projections are
-int8 now (they were FP8 and BF16), so past 2,048 tokens the last few of the 2,048 positions picked can differ, and the gate rounds
-once instead of twice. It uses about 8 MB of GPU memory more a layer.
+int8 now (they were FP8 and BF16), so past 2,048 tokens the last few of the 2,048 positions picked can differ. FlashInfer's attention
+scales its 8-bit weights in parts of a row's positions; on 56 processors a row has fewer parts, so they round in other groups (about
+1% of the attention's output between two other counts of parts [meas, derpk31duo's unit]; `K31_DSA_ATTN_SMS=0` keeps 1.13's). The gate
+rounds once instead of twice. The chain uses about 8 MB of GPU memory more a layer.
 
 It takes decode steps in which every conversation brings the same number of rows, up to 20 (`K31_DSA_CHAIN_ROWS`, at most 24). Prompts,
 mixed steps and `KV_FORMAT=fp8i4` keep 1.13's path.
