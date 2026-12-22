@@ -22,7 +22,7 @@ printf '{\n "media_proc_cfg": {"in_patch_limit": 65536, "patch_size": 14, "merge
 printf '{"format": "k31-inproj-v1", "layers": {}}\n' > "$W/data/k31-inproj-c/manifest.json"
 ln -sfn "$W/data/k31-inproj-c" "$W/inproj-link"
 SHA=$(sha256sum "$W/data/k31-inproj-c/manifest.json" | cut -d' ' -f1)
-cp "$SRC/engine/k31.sh" "$W/repo/engine/"; cp -r "$SRC/engine/profiles" "$W/repo/engine/"
+cp "$SRC/engine/k31.sh" "$W/repo/engine/"; cp -r "$SRC/engine/profiles" "$SRC/engine/overlay" "$W/repo/engine/"
 mkdir -p "$W/repo/engine/k31_engine"; cp "$SRC/engine/k31_engine/storefiles.py" "$W/repo/engine/k31_engine/"
 CFG="NATIVE=$W/native
 MODEL=$W/model

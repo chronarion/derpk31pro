@@ -13,7 +13,7 @@ set -u
 SRC=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 W=${1:-$(mktemp -d)}
 mkdir -p "$W/bin" "$W/repo/engine" "$W/repo/tools/runner/universes" "$W/model" "$W/native" "$W/hi2" "$W/draft" "$W/means" "$W/state"
-cp "$SRC/engine/k31.sh" "$W/repo/engine/"; cp -r "$SRC/engine/profiles" "$W/repo/engine/"
+cp "$SRC/engine/k31.sh" "$W/repo/engine/"; cp -r "$SRC/engine/profiles" "$SRC/engine/overlay" "$W/repo/engine/"
 printf 'export K31_MODE=staged\n' > "$W/repo/engine/profiles/nolimit.env"      # (a profile without a memory limit)
 cat > "$W/repo/config.env" <<EOC
 NATIVE=$W/native

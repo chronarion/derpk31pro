@@ -11,6 +11,7 @@ W=${1:-$(mktemp -d)}
 mkdir -p "$W/bin" "$W/repo/engine" "$W/repo/tools/runner/universes" "$W/model" "$W/native" "$W/hi2" "$W/draft" "$W/means" "$W/state"
 cp "$SRC/engine/k31.sh" "$W/repo/engine/"; cp -r "$SRC/engine/profiles" "$W/repo/engine/"
 printf 'export K31_MODE=staged\n' > "$W/repo/engine/profiles/nofork.env"      # (a profile without the fork headers)
+printf '. "$(dirname "${BASH_SOURCE[0]}")/fast.env"\nunset K31_MM_K2 K31_MM_K2D K31_MM_LEAN\n' > "$W/repo/engine/profiles/bare.env"   # (fast without the trims it turns on since 2.0)
 cat > "$W/repo/config.env" <<EOC
 NATIVE=$W/native
 MODEL=$W/model
@@ -45,13 +46,13 @@ run() { local case=$1 prof=$2; shift 2; export STUB_LOG=$W/$case.log; : > "$STUB
   RUN=$(grep '^docker run ' "$STUB_LOG" | grep -v -- '-m band.sidecar' || true); echo "$OUT" > "$W/$case.out"; }
 has() { case "$RUN" in *"$1"*) return 0;; esac; return 1; }
 P=/usr/local/lib/python3.12/dist-packages/vllm/third_party/deep_gemm/include/deep_gemm
-run plain fast
+run plain bare
 [ "$RC" = 0 ] && has "overlay/megamoe_k31/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe_situ.cuh:$P/impls/sm100_fp8_fp4_mega_moe_situ.cuh:ro" \
   && has "overlay/megamoe_k31/include/deep_gemm/scheduler/mega_moe.cuh:$P/scheduler/mega_moe.cuh:ro" && ! has megamoe_k31_k \
   && echo "PASS fast without the flags: overlay/megamoe_k31's two headers (v1.4's)" || { echo "FAIL plain (rc $RC): $RUN"; FAIL=1; }
 PLAIN=$RUN
 for f in "K31_MM_ALLT=1" "K31_MM_FEW_COMBINE=1" "K31_MM_ALLT=1 K31_MM_FEW_COMBINE=1"; do
-  run k fast $f
+  run k bare $f
   [ "$RC" = 0 ] && has "overlay/megamoe_k31_k/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe_situ.cuh:$P/impls/sm100_fp8_fp4_mega_moe_situ.cuh:ro" \
     && has "overlay/megamoe_k31_k/include/deep_gemm/scheduler/mega_moe.cuh:$P/scheduler/mega_moe.cuh:ro" \
     && echo "PASS fast with $f: the K build's two headers" || { echo "FAIL k $f (rc $RC): $RUN"; FAIL=1; }
@@ -60,7 +61,7 @@ for f in "K31_MM_ALLT=1" "K31_MM_FEW_COMBINE=1" "K31_MM_ALLT=1 K31_MM_FEW_COMBIN
   [ "$a" = "$b" ] && echo "PASS   ($f) the two command lines differ only by the headers' folder and the flags" \
     || { echo "FAIL ($f) other differences: $(diff <(echo "$a") <(echo "$b") | head -6 | tr '\n' ' ')"; FAIL=1; }
 done
-run k0 fast K31_MM_ALLT=0 K31_MM_FEW_COMBINE=0
+run k0 bare K31_MM_ALLT=0 K31_MM_FEW_COMBINE=0
 [ "$RC" = 0 ] && ! has megamoe_k31_k && has "overlay/megamoe_k31/include" \
   && echo "PASS fast with both flags 0: v1.4's headers" || { echo "FAIL k0 (rc $RC)"; FAIL=1; }
 run nofork nofork K31_MM_ALLT=1

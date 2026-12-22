@@ -444,6 +444,16 @@ up() {
     [ -n "${MEGAMOE_FORK:-}" ] || { log "K31_MM_ALLT / K31_MM_FEW_COMBINE need MEGAMOE_FORK=1 (C1 / C3 are built into the fork's headers)"; return 1; }
     FORK_INC=$D/overlay/megamoe_k31_k/include/deep_gemm
   fi
+  # Since 2.0 the profiles with the RTX turn on K31_MM_K2, K31_MM_K2D and K31_MM_LEAN (below), each built on the one
+  # before. A value from a profile or config.env steps aside, with a line, where it does not go with what was asked for:
+  # the K build, no fork headers, or the one below it turned off (K31_MM_K2=0 alone gives 1.13's headers). Given in the
+  # environment, what does not go together is refused below
+  _mm_off=
+  _mm_drop() { [[ "$_caller" == *"declare -x $1="* ]] || [ "${!1:-0}" = 0 ] || { export "$1=0"; _mm_off="$_mm_off $1"; }; }
+  { [ -n "${MEGAMOE_FORK:-}" ] && [ "${K31_MM_ALLT:-0}" != 1 ] && [ "${K31_MM_FEW_COMBINE:-0}" != 1 ]; } || _mm_drop K31_MM_K2
+  { [ "${K31_MM_K2:-0}" = 1 ] && [ -z "${K31_MM_K2_BITS:-}" ]; } || _mm_drop K31_MM_K2D
+  [ "${K31_MM_K2D:-0}" = 1 ] || { _mm_drop K31_MM_LEAN; _mm_drop K31_MM_GATE_LATE; }
+  [ -z "$_mm_off" ] || log "MegaMoE: the profile's$_mm_off off: not with the settings given (docs/mm-decode-trim.md)"
   # K31_MM_K2=1 (from DerpK31Duo; docs/mm-decode-trim.md): the K2 build of the fork's two headers (overlay/megamoe_k31_k2:
   # the served headers plus K2's bit-equal trims, DRP_K2 13 = the fair-wave skip, the walk, the combine without its poll; a
   # separate JIT instantiation of every MegaMoE kernel). K31_MM_K2_BITS=N serves other bits (a copy of the K2 kernel

@@ -13,7 +13,7 @@ SRC=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 W=${1:-$(mktemp -d)}
 mkdir -p "$W/bin" "$W/repo/engine" "$W/repo/tools/runner/universes" "$W/model" "$W/draft" "$W/means" "$W/state"
 printf '{\n "media_proc_cfg": {"in_patch_limit": 65536, "patch_size": 14, "merge_kernel_size": 2},\n "auto_map": {"AutoProcessor": "x"}\n}\n' > "$W/model/preprocessor_config.json"
-cp "$SRC/engine/k31.sh" "$W/repo/engine/"; cp -r "$SRC/engine/profiles" "$W/repo/engine/"
+cp "$SRC/engine/k31.sh" "$W/repo/engine/"; cp -r "$SRC/engine/profiles" "$SRC/engine/overlay" "$W/repo/engine/"
 mkdir -p "$W/repo/engine/k31_engine"; cp "$SRC/engine/k31_engine/storefiles.py" "$W/repo/engine/k31_engine/"
 store() {   # a hi2-k2 record store's layout.json and 92 layers of sparse files, real sizes (no disk space)
   local d=$1 L; mkdir -p "$d"
@@ -63,13 +63,13 @@ config repo
 BASE=${K31SH_BASE:-HEAD}
 if git -C "$SRC" cat-file -e "$BASE:engine/k31.sh" 2>/dev/null; then
   mkdir -p "$W/head/engine" "$W/head/tools/runner/universes"
-  git -C "$SRC" show "$BASE:engine/k31.sh" > "$W/head/engine/k31.sh"; cp -r "$SRC/engine/profiles" "$W/head/engine/"
+  git -C "$SRC" show "$BASE:engine/k31.sh" > "$W/head/engine/k31.sh"; cp -r "$SRC/engine/profiles" "$SRC/engine/overlay" "$W/head/engine/"
   mkdir -p "$W/head/engine/k31_engine"; cp "$SRC/engine/k31_engine/storefiles.py" "$W/head/engine/k31_engine/"
   config head
   for p in fast default; do
-    run h-$p head $p; A=$(echo "$RUN" | sed "s#$W/head#TREE#g")
-    run n-$p repo $p; B=$(echo "$RUN" | sed "s#$W/repo#TREE#g")
-    run c-$p repo $p CONTEXT=256K KV_FORMAT=fp8; C=$(echo "$RUN" | sed "s#$W/repo#TREE#g")
+    run h-$p head $p K31_MM_K2=0; A=$(echo "$RUN" | sed "s#$W/head#TREE#g")
+    run n-$p repo $p K31_MM_K2=0; B=$(echo "$RUN" | sed "s#$W/repo#TREE#g")
+    run c-$p repo $p K31_MM_K2=0 CONTEXT=256K KV_FORMAT=fp8; C=$(echo "$RUN" | sed "s#$W/repo#TREE#g")
     { [ -n "$A" ] && [ "$A" = "$B" ] && [ "$A" = "$C" ]; } \
       && pass "profile $p, CONTEXT and KV_FORMAT unset, and CONTEXT=256K KV_FORMAT=fp8: docker commands byte for byte those of $BASE's k31.sh" \
       || fail "$p differs: $(diff <(echo "$A" | tr ' ' '\n') <(echo "$B" | tr ' ' '\n') | head -6 | tr '\n' ' ')"

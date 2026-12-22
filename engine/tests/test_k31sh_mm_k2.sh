@@ -13,6 +13,7 @@ mkdir -p "$W/bin" "$W/repo/engine" "$W/repo/tools/runner/universes" "$W/model" "
 cp "$SRC/engine/k31.sh" "$W/repo/engine/"; cp -r "$SRC/engine/profiles" "$W/repo/engine/"
 mkdir -p "$W/repo/engine/overlay"; cp -r "$SRC/engine/overlay/megamoe_k31_k2" "$W/repo/engine/overlay/"
 printf 'export K31_MODE=staged\n' > "$W/repo/engine/profiles/nofork.env"      # (a profile without the fork headers)
+printf '. "$(dirname "${BASH_SOURCE[0]}")/fast.env"\nunset K31_MM_K2 K31_MM_K2D K31_MM_LEAN\n' > "$W/repo/engine/profiles/bare.env"   # (fast without the trims it turns on since 2.0)
 cat > "$W/repo/config.env" <<EOC
 NATIVE=$W/native
 MODEL=$W/model
@@ -47,12 +48,12 @@ run() { local case=$1 prof=$2; shift 2; export STUB_LOG=$W/$case.log; : > "$STUB
   RUN=$(grep '^docker run ' "$STUB_LOG" | grep -v -- '-m band.sidecar' || true); echo "$OUT" > "$W/$case.out"; }
 has() { case "$RUN" in *"$1"*) return 0;; esac; return 1; }
 P=/usr/local/lib/python3.12/dist-packages/vllm/third_party/deep_gemm/include/deep_gemm
-run plain fast
+run plain bare
 [ "$RC" = 0 ] && has "overlay/megamoe_k31/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe_situ.cuh:$P/impls/sm100_fp8_fp4_mega_moe_situ.cuh:ro" \
   && ! has megamoe_k31_k2 && ! has megamoe_k2_b && echo "PASS fast without K31_MM_K2: overlay/megamoe_k31's two headers" \
   || { echo "FAIL plain (rc $RC): $RUN"; FAIL=1; }
 PLAIN=$RUN
-run k2 fast K31_MM_K2=1
+run k2 bare K31_MM_K2=1
 [ "$RC" = 0 ] && has "overlay/megamoe_k31_k2/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe_situ.cuh:$P/impls/sm100_fp8_fp4_mega_moe_situ.cuh:ro" \
   && has "overlay/megamoe_k31_k2/include/deep_gemm/scheduler/mega_moe.cuh:$P/scheduler/mega_moe.cuh:ro" \
   && echo "PASS fast with K31_MM_K2=1: the K2 build's two headers" || { echo "FAIL k2 (rc $RC): $RUN"; FAIL=1; }
@@ -60,7 +61,7 @@ a=$(echo "$PLAIN" | tr ' ' '\n' | grep -v '^$' | sort)
 b=$(echo "$RUN" | sed 's#megamoe_k31_k2/#megamoe_k31/#g; s/ -e K31_MM_K2 / /' | tr ' ' '\n' | grep -v '^$' | sort)
 [ "$a" = "$b" ] && echo "PASS   the two command lines differ only by the headers' folder and the flag" \
   || { echo "FAIL other differences: $(diff <(echo "$a") <(echo "$b") | head -6 | tr '\n' ' ')"; FAIL=1; }
-run k2b15 fast K31_MM_K2=1 K31_MM_K2_BITS=15
+run k2b15 bare K31_MM_K2=1 K31_MM_K2_BITS=15
 H=$W/state/megamoe_k2_b15
 [ "$RC" = 0 ] && has "$H/impls/sm100_fp8_fp4_mega_moe_situ.cuh:$P/impls/sm100_fp8_fp4_mega_moe_situ.cuh:ro" \
   && has "$H/scheduler/mega_moe.cuh:$P/scheduler/mega_moe.cuh:ro" \
@@ -69,9 +70,9 @@ H=$W/state/megamoe_k2_b15
   && cmp -s $H/scheduler/mega_moe.cuh "$SRC/engine/overlay/megamoe_k31_k2/include/deep_gemm/scheduler/mega_moe.cuh" \
   && echo "PASS K31_MM_K2_BITS=15: the K2 headers with #define DRP_K2 15 in front, from the state folder" \
   || { echo "FAIL k2b15 (rc $RC): $RUN"; FAIL=1; }
-run k2b16 fast K31_MM_K2=1 K31_MM_K2_BITS=16
+run k2b16 bare K31_MM_K2=1 K31_MM_K2_BITS=16
 [ "$RC" != 0 ] && [ -z "$RUN" ] && echo "PASS K31_MM_K2_BITS=16: refused before anything starts" || { echo "FAIL k2b16 (rc $RC)"; FAIL=1; }
-run k2k fast K31_MM_K2=1 K31_MM_ALLT=1
+run k2k bare K31_MM_K2=1 K31_MM_ALLT=1
 [ "$RC" != 0 ] && [ -z "$RUN" ] && grep -q "separate builds" "$W/k2k.out" \
   && echo "PASS K31_MM_K2 with the K build: refused before anything starts" || { echo "FAIL k2k (rc $RC): $(tail -2 $W/k2k.out)"; FAIL=1; }
 run nofork nofork K31_MM_K2=1

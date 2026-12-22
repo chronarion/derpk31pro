@@ -15,6 +15,7 @@ mkdir -p "$W/bin" "$W/repo/engine" "$W/repo/tools/runner/universes" "$W/model" "
 cp "$SRC/engine/k31.sh" "$W/repo/engine/"; cp -r "$SRC/engine/profiles" "$W/repo/engine/"
 mkdir -p "$W/repo/engine/overlay"; cp -r "$SRC/engine/overlay/megamoe_k31_k2" "$SRC/engine/overlay/megamoe_k31_k2d" "$W/repo/engine/overlay/"
 printf 'export K31_MODE=staged\n' > "$W/repo/engine/profiles/nofork.env"      # (a profile without the fork headers)
+printf '. "$(dirname "${BASH_SOURCE[0]}")/fast.env"\nunset K31_MM_K2 K31_MM_K2D K31_MM_LEAN\n' > "$W/repo/engine/profiles/bare.env"   # (fast without the trims it turns on since 2.0)
 cat > "$W/repo/config.env" <<EOC
 NATIVE=$W/native
 MODEL=$W/model
@@ -50,12 +51,12 @@ run() { local case=$1 prof=$2; shift 2; export STUB_LOG=$W/$case.log; : > "$STUB
 has() { case "$RUN" in *"$1"*) return 0;; esac; return 1; }
 P=/usr/local/lib/python3.12/dist-packages/vllm/third_party/deep_gemm/include/deep_gemm
 K=overlay/megamoe_k31_k2d/include/deep_gemm
-run k2 fast K31_MM_K2=1
+run k2 bare K31_MM_K2=1
 [ "$RC" = 0 ] && has "overlay/megamoe_k31_k2/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe_situ.cuh:$P/impls/sm100_fp8_fp4_mega_moe_situ.cuh:ro" \
   && ! has megamoe_k31_k2d && ! has megamoe_k2d_b && echo "PASS fast with K31_MM_K2=1 alone: the K2 build's two headers" \
   || { echo "FAIL k2 (rc $RC): $RUN"; FAIL=1; }
 K2RUN=$RUN
-run k2d fast K31_MM_K2=1 K31_MM_K2D=1
+run k2d bare K31_MM_K2=1 K31_MM_K2D=1
 [ "$RC" = 0 ] && has "$K/impls/sm100_fp8_fp4_mega_moe_situ.cuh:$P/impls/sm100_fp8_fp4_mega_moe_situ.cuh:ro" \
   && has "$K/scheduler/mega_moe.cuh:$P/scheduler/mega_moe.cuh:ro" && grep -q "the K2D build (DRP_K2D 2)" "$W/k2d.out" \
   && echo "PASS fast with K31_MM_K2=1 K31_MM_K2D=1: the K2D build's two headers (DRP_K2D 2)" || { echo "FAIL k2d (rc $RC): $RUN"; FAIL=1; }
@@ -63,7 +64,7 @@ a=$(echo "$K2RUN" | tr ' ' '\n' | grep -v '^$' | sort)
 b=$(echo "$RUN" | sed 's#megamoe_k31_k2d/#megamoe_k31_k2/#g; s/ -e K31_MM_K2D / /' | tr ' ' '\n' | grep -v '^$' | sort)
 [ "$a" = "$b" ] && echo "PASS   the two command lines differ only by the headers' folder and the flag" \
   || { echo "FAIL other differences: $(diff <(echo "$a") <(echo "$b") | head -6 | tr '\n' ' ')"; FAIL=1; }
-run k2db7 fast K31_MM_K2=1 K31_MM_K2D=1 K31_MM_K2D_BITS=7
+run k2db7 bare K31_MM_K2=1 K31_MM_K2D=1 K31_MM_K2D_BITS=7
 H=$W/state/megamoe_k2d_b7
 [ "$RC" = 0 ] && has "$H/impls/sm100_fp8_fp4_mega_moe_situ.cuh:$P/impls/sm100_fp8_fp4_mega_moe_situ.cuh:ro" \
   && has "$H/scheduler/mega_moe.cuh:$P/scheduler/mega_moe.cuh:ro" \
@@ -72,7 +73,7 @@ H=$W/state/megamoe_k2d_b7
   && cmp -s $H/scheduler/mega_moe.cuh "$SRC/engine/$K/scheduler/mega_moe.cuh" \
   && echo "PASS K31_MM_K2D_BITS=7: the K2D headers with #define DRP_K2D 7 in front, from the state folder" \
   || { echo "FAIL k2db7 (rc $RC): $RUN"; FAIL=1; }
-run k2db10 fast K31_MM_K2=1 K31_MM_K2D=1 K31_MM_K2D_BITS=10
+run k2db10 bare K31_MM_K2=1 K31_MM_K2D=1 K31_MM_K2D_BITS=10
 H=$W/state/megamoe_k2d_b10
 [ "$RC" = 0 ] && has "$H/impls/sm100_fp8_fp4_mega_moe_situ.cuh:$P/impls/sm100_fp8_fp4_mega_moe_situ.cuh:ro" \
   && [ "$(head -1 $H/impls/sm100_fp8_fp4_mega_moe_situ.cuh)" = "#define DRP_K2D 10" ] \
@@ -88,42 +89,42 @@ gate() {   # gate CASE FOLDER LINES...: the K2D headers with these #define lines
     && cmp -s $h/scheduler/mega_moe.cuh "$SRC/engine/$K/scheduler/mega_moe.cuh" \
     && echo "PASS $c: the K2D headers with '$(printf '%s; ' "$@")' in front, from the state folder" \
     || { echo "FAIL $c (rc $RC): $RUN"; FAIL=1; }; }
-run k2dg1 fast K31_MM_K2=1 K31_MM_K2D=1 K31_MM_GATE_LATE=1
+run k2dg1 bare K31_MM_K2=1 K31_MM_K2D=1 K31_MM_GATE_LATE=1
 gate K31_MM_GATE_LATE=1 megamoe_k2d_g1 "#define DRP_GATE_LATE 1"
 grep -q "the K2D build (DRP_K2D 2, DRP_GATE_LATE 1) from $W/state/megamoe_k2d_g1" "$W/k2dg1.out" && has "-e K31_MM_GATE_LATE" \
   && echo "PASS   its line names the gate, and the engine gets the setting" || { echo "FAIL k2dg1's line: $(grep -a MegaMoE $W/k2dg1.out)"; FAIL=1; }
-run k2db10g2 fast K31_MM_K2=1 K31_MM_K2D=1 K31_MM_K2D_BITS=10 K31_MM_GATE_LATE=2
+run k2db10g2 bare K31_MM_K2=1 K31_MM_K2D=1 K31_MM_K2D_BITS=10 K31_MM_GATE_LATE=2
 gate "K31_MM_K2D_BITS=10 K31_MM_GATE_LATE=2" megamoe_k2d_b10_g2 "#define DRP_K2D 10" "#define DRP_GATE_LATE 2"
-run k2dl fast K31_MM_K2=1 K31_MM_K2D=1 K31_MM_LEAN=1
+run k2dl bare K31_MM_K2=1 K31_MM_K2D=1 K31_MM_LEAN=1
 gate K31_MM_LEAN=1 megamoe_k2d_l "#define DRP_LEAN 15"
-run k2dg1l fast K31_MM_K2=1 K31_MM_K2D=1 K31_MM_GATE_LATE=1 K31_MM_LEAN=1
+run k2dg1l bare K31_MM_K2=1 K31_MM_K2D=1 K31_MM_GATE_LATE=1 K31_MM_LEAN=1
 gate "K31_MM_GATE_LATE=1 K31_MM_LEAN=1" megamoe_k2d_g1_l "#define DRP_GATE_LATE 1" "#define DRP_LEAN 15"
 grep -q "the K2D build (DRP_K2D 2, DRP_GATE_LATE 1, DRP_LEAN 15) from " "$W/k2dg1l.out" \
   && echo "PASS   its line names both" || { echo "FAIL k2dg1l's line: $(grep -a MegaMoE $W/k2dg1l.out)"; FAIL=1; }
-run k2dl2 fast K31_MM_K2=1 K31_MM_K2D=1 K31_MM_LEAN=2
+run k2dl2 bare K31_MM_K2=1 K31_MM_K2D=1 K31_MM_LEAN=2
 [ "$RC" != 0 ] && [ -z "$RUN" ] && grep -q "K31_MM_LEAN=2: 1 " "$W/k2dl2.out" \
   && echo "PASS K31_MM_LEAN=2: refused before anything starts" || { echo "FAIL k2dl2 (rc $RC): $(tail -2 $W/k2dl2.out)"; FAIL=1; }
-run lonly fast K31_MM_K2=1 K31_MM_LEAN=1
+run lonly bare K31_MM_K2=1 K31_MM_LEAN=1
 [ "$RC" != 0 ] && [ -z "$RUN" ] && grep -q "K31_MM_LEAN needs K31_MM_K2D=1" "$W/lonly.out" \
   && echo "PASS K31_MM_LEAN without K31_MM_K2D: refused before anything starts" || { echo "FAIL lonly (rc $RC): $(tail -2 $W/lonly.out)"; FAIL=1; }
-run k2dg0 fast K31_MM_K2=1 K31_MM_K2D=1 K31_MM_GATE_LATE=0 K31_MM_LEAN=0
+run k2dg0 bare K31_MM_K2=1 K31_MM_K2D=1 K31_MM_GATE_LATE=0 K31_MM_LEAN=0
 [ "$RC" = 0 ] && has "$K/impls/sm100_fp8_fp4_mega_moe_situ.cuh:$P/impls/sm100_fp8_fp4_mega_moe_situ.cuh:ro" && ! has megamoe_k2d_ \
   && echo "PASS K31_MM_GATE_LATE=0 K31_MM_LEAN=0: the K2D build's own headers" || { echo "FAIL k2dg0 (rc $RC): $RUN"; FAIL=1; }
-run k2dg9 fast K31_MM_K2=1 K31_MM_K2D=1 K31_MM_GATE_LATE=9
+run k2dg9 bare K31_MM_K2=1 K31_MM_K2D=1 K31_MM_GATE_LATE=9
 [ "$RC" != 0 ] && [ -z "$RUN" ] && grep -q "K31_MM_GATE_LATE=9: 0-8" "$W/k2dg9.out" \
   && echo "PASS K31_MM_GATE_LATE=9: refused before anything starts" || { echo "FAIL k2dg9 (rc $RC): $(tail -2 $W/k2dg9.out)"; FAIL=1; }
-run g1only fast K31_MM_K2=1 K31_MM_GATE_LATE=1
+run g1only bare K31_MM_K2=1 K31_MM_GATE_LATE=1
 [ "$RC" != 0 ] && [ -z "$RUN" ] && grep -q "K31_MM_GATE_LATE needs K31_MM_K2D=1" "$W/g1only.out" \
   && echo "PASS K31_MM_GATE_LATE without K31_MM_K2D: refused before anything starts" || { echo "FAIL g1only (rc $RC): $(tail -2 $W/g1only.out)"; FAIL=1; }
-run k2db16 fast K31_MM_K2=1 K31_MM_K2D=1 K31_MM_K2D_BITS=16
+run k2db16 bare K31_MM_K2=1 K31_MM_K2D=1 K31_MM_K2D_BITS=16
 [ "$RC" != 0 ] && [ -z "$RUN" ] && echo "PASS K31_MM_K2D_BITS=16: refused before anything starts" || { echo "FAIL k2db16 (rc $RC)"; FAIL=1; }
-run nok2 fast K31_MM_K2D=1
+run nok2 bare K31_MM_K2D=1
 [ "$RC" != 0 ] && [ -z "$RUN" ] && grep -q "K31_MM_K2D needs K31_MM_K2=1" "$W/nok2.out" \
   && echo "PASS K31_MM_K2D=1 without K31_MM_K2=1: refused before anything starts" || { echo "FAIL nok2 (rc $RC): $(tail -2 $W/nok2.out)"; FAIL=1; }
-run k2bits fast K31_MM_K2=1 K31_MM_K2_BITS=13 K31_MM_K2D=1
+run k2bits bare K31_MM_K2=1 K31_MM_K2_BITS=13 K31_MM_K2D=1
 [ "$RC" != 0 ] && [ -z "$RUN" ] && grep -q "separate builds" "$W/k2bits.out" \
   && echo "PASS K31_MM_K2D with K31_MM_K2_BITS: refused before anything starts" || { echo "FAIL k2bits (rc $RC): $(tail -2 $W/k2bits.out)"; FAIL=1; }
-run bitsonly fast K31_MM_K2=1 K31_MM_K2D_BITS=2
+run bitsonly bare K31_MM_K2=1 K31_MM_K2D_BITS=2
 [ "$RC" != 0 ] && [ -z "$RUN" ] && grep -q "K31_MM_K2D_BITS needs K31_MM_K2D=1" "$W/bitsonly.out" \
   && echo "PASS K31_MM_K2D_BITS without K31_MM_K2D: refused before anything starts" || { echo "FAIL bitsonly (rc $RC): $(tail -2 $W/bitsonly.out)"; FAIL=1; }
 run nofork nofork K31_MM_K2=1 K31_MM_K2D=1

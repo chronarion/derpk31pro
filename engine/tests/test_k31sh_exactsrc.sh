@@ -15,7 +15,7 @@ set -u
 SRC=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 W=${1:-$(mktemp -d)}
 mkdir -p "$W/bin" "$W/repo/engine" "$W/repo/tools/runner/universes" "$W/model" "$W/native" "$W/draft" "$W/means" "$W/state"
-cp "$SRC/engine/k31.sh" "$W/repo/engine/"; cp -r "$SRC/engine/profiles" "$W/repo/engine/"
+cp "$SRC/engine/k31.sh" "$W/repo/engine/"; cp -r "$SRC/engine/profiles" "$SRC/engine/overlay" "$W/repo/engine/"
 mkdir -p "$W/repo/engine/k31_engine"; cp "$SRC/engine/k31_engine/storefiles.py" "$W/repo/engine/k31_engine/"
 printf 'export K31_MODE=hbm DRAFTS=4\n' > "$W/repo/engine/profiles/plainhbm.env"   # (a profile in mode hbm)
 store() {   # store DIR [skip-file...]: a hi2-k2 record store's layout.json and 92 layers of sparse files, real sizes
@@ -82,8 +82,8 @@ if git -C "$SRC" cat-file -e v1.7:engine/k31.sh 2>/dev/null; then
   git -C "$SRC" show v1.7:engine/k31.sh > "$W/repo17/engine/k31.sh"; cp -r "$SRC/engine/profiles" "$W/repo17/engine/"
   config repo17 "NATIVE=$W/native"
   for p in fast default nortx fast-nortx; do
-    run r17-$p repo17 $p; A=$(echo "$RUN" | sed "s#$W/repo17#TREE#g")
-    run r18-$p repo $p; B=$(echo "$RUN" | sed "s#$W/repo#TREE#g")
+    run r17-$p repo17 $p K31_MM_K2=0; A=$(echo "$RUN" | sed "s#$W/repo17#TREE#g")
+    run r18-$p repo $p K31_MM_K2=0; B=$(echo "$RUN" | sed "s#$W/repo#TREE#g")
     { [ -n "$A" ] && [ "$A" = "$B" ]; } && pass "profile $p, NATIVE set, K31_EXACT_SRC unset: docker commands byte for byte as release 1.7's k31.sh" \
       || fail "$p differs from 1.7: $(diff <(echo "$A" | tr ' ' '\n') <(echo "$B" | tr ' ' '\n') | head -6 | tr '\n' ' ')"
   done

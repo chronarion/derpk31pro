@@ -1,7 +1,9 @@
 # The experts' program, trimmed for answer steps
 
-Status: built, every switch off by default; the CPU checks pass; not measured in this service yet. The headers are derpk31duo's,
-byte for byte, where the first two builds are served since its 1.9. [meas] = measured, [est] = an estimate.
+Status: `K31_MM_K2`, `K31_MM_K2D` and `K31_MM_LEAN` are on in the profiles with the RTX since 2.0 (`fast.env`; `default`, `quality` and
+`quality8` start from it) and off in those without it, where they are not measured; `K31_MM_GATE_LATE` is off everywhere. The CPU
+checks pass; not measured in this service yet. The headers are derpk31duo's, byte for byte, where the first two builds are served
+since its 1.9. [meas] = measured, [est] = an estimate.
 
 The experts that stay exact are computed by MegaMoE, a kernel that DeepGEMM compiles for each layer. In an answer step (5 to 40
 rows) a call computes 12 to 31 experts, so what it does before its first and after its last expert counts. Four switches
@@ -42,12 +44,15 @@ layers 1-35 [est]) and almost absent in `default`, and there the shared experts'
 before the RTX's request does [meas]: at most 0.01 ms a step [est]. It is meant for derpk31duo, where each station computes half of
 the experts and the request alone is late.
 
-## Turning them on
+## Switching them
 
-In `config.env` or in front of `k31.sh up`: `K31_MM_K2=1 K31_MM_K2D=1 K31_MM_LEAN=1`. `k31.sh` names the build it serves ("MegaMoE: the
-K2D build (DRP_K2D 2, DRP_LEAN 15) from ...") and refuses combinations that do not go together. Before a release turns them on: the
-output bytes on a GPU at this service's sizes (174 to 506 experts a layer, 1 to 300 rows: derpk31duo's `duo/ut_mmgate.sh` runs 230
-and 506), then an A/B with the panel's cells.
+Each is built on the one before, so turning one off turns off what the profile puts on top of it: `K31_MM_LEAN=0` leaves K2D,
+`K31_MM_K2D=0` leaves K2, and `K31_MM_K2=0` alone gives 1.13's headers. Asking for another build (`K31_MM_ALLT=1`, `K31_MM_FEW_COMBINE=1`,
+`MEGAMOE_FORK=`) turns off all three. Set them in `config.env` or in front of `k31.sh up`; without the RTX,
+`K31_MM_K2=1 K31_MM_K2D=1 K31_MM_LEAN=1` in front of `k31.sh up` turns them on. `k31.sh` names the build it serves ("MegaMoE: the K2D build
+(DRP_K2D 2, DRP_LEAN 15) from ...") and what stepped aside, and refuses what does not go together when the environment itself asks
+for it. Before the release that turns them on: the output bytes on a GPU at this service's sizes (174 to 506 experts a layer,
+1 to 300 rows: derpk31duo's `duo/ut_mmgate.sh` runs 230 and 506), then an A/B with the panel's cells.
 
 ## Checks
 
