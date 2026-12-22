@@ -37,6 +37,9 @@ KQ = (28, 24)               # K groups (128 inputs) of w13 and w2: Kimi K3.1 Pro
 # the decode stager sits on the critical path in ~half the MoE calls of `fast` (W2 trace: ~2.9 ms per forward at one
 # request).
 SWAR = os.environ.get("K31_STAGER_SWAR", "0") == "1"
+# K31_MERGE_FAST=1 (docs/decode-kernels.md): promotions' merges through merge_fast_kernel (the same bytes, 10.7 us instead
+# of 17.4 on 152 blocks)
+MERGE_FAST = os.environ.get("K31_MERGE_FAST", "0") == "1"
 _SWAR_STAGE = ("""        const uint8_t* b = reinterpret_cast<const uint8_t*>(&v);
         uint4 x0, x1;
         uint16_t* p0 = reinterpret_cast<uint16_t*>(&x0);
@@ -425,6 +428,58 @@ __global__ void __launch_bounds__(THREADS) merge_kernel(const uint8_t* __restric
   }
 }
 
+// K31_MERGE_FAST: the same bytes. A thread has four loads of each record under way at a time (merge_kernel: one, so it spends
+// its time waiting for them), and the codes are put together 16 record bits at a time instead of by bytes.
+// 16 record bits (eight 2-bit codes) -> 32 bits, code k in the low half of nibble k
+__device__ __forceinline__ uint32_t nib(uint32_t x) {
+  x = (x | (x << 8)) & 0x00FF00FFu;
+  x = (x | (x << 4)) & 0x0F0F0F0Fu;
+  return (x | (x << 2)) & 0x33333333u;
+}
+__device__ __forceinline__ uint2 nib2(uint32_t h, uint32_t l) {
+  return make_uint2(nib(h & 0xFFFFu) << 2 | nib(l & 0xFFFFu), nib(h >> 16) << 2 | nib(l >> 16));
+}
+__global__ void __launch_bounds__(THREADS) merge_fast_kernel(const uint8_t* __restrict__ hi, const uint8_t* __restrict__ lo,
+    Dst dst, Geo g) {
+  constexpr int U = 4;
+  const long long c13 = g.c13b, codes = g.codesb, s13 = g.s13b;
+  const long long total16 = (codes + s13 + g.s2b) >> 4, code16 = codes >> 4, step = (long long)gridDim.x * THREADS;
+  uint8_t* const d13 = dst.base[0];
+  uint8_t* const d2 = dst.base[1];
+  uint8_t* const ds13 = dst.base[2];
+  uint8_t* const ds2 = dst.base[3];
+  const int six = g.sf6, n13 = g.n[0], n2 = g.n[1], kq13 = g.kq[0], kq2 = g.kq[1];
+  for (long long i0 = (long long)blockIdx.x * THREADS + threadIdx.x; i0 < total16; i0 += U * step) {
+    uint4 h[U], l[U];
+#pragma unroll
+    for (int u = 0; u < U; u++) {
+      const long long i = i0 + u * step;
+      if (i < total16) l[u] = reinterpret_cast<const uint4*>(lo)[i];
+      if (i < code16) h[u] = reinterpret_cast<const uint4*>(hi)[i];
+    }
+#pragma unroll
+    for (int u = 0; u < U; u++) {
+      const long long i = i0 + u * step, off = i * 16;
+      if (i < code16) {
+        const uint2 a = nib2(h[u].x, l[u].x), b = nib2(h[u].y, l[u].y), c = nib2(h[u].z, l[u].z), d = nib2(h[u].w, l[u].w);
+        uint4* o = reinterpret_cast<uint4*>(off < c13 ? d13 + 2 * off : d2 + 2 * (off - c13));
+        o[0] = make_uint4(a.x, a.y, b.x, b.y);
+        o[1] = make_uint4(c.x, c.y, d.x, d.y);
+      } else if (i < total16) {
+        const long long so = off - codes;
+        if (!six) {
+          *reinterpret_cast<uint4*>(so < s13 ? ds13 + so : ds2 + (so - s13)) = l[u];
+        } else {
+          const bool t = so >= s13;
+          const long long w = (t ? so - s13 : so) >> 2;
+          const int N = t ? n2 : n13, kq = (int)(w / N);
+          put16(t ? ds2 : ds13, 1, t ? kq2 : kq13, kq, (int)(w - (long long)kq * N), w, l[u]);
+        }
+      }
+    }
+  }
+}
+
 // ---------------------------------------------------------------------------------------------------- extract
 // A native row -> its hi2 record: the top two bits of every nibble, and the scale bytes lowered by one (zero stays
 // zero), as hi2-k1 bytes or hi2-k2 units (the canonical encoder of recfmt.py: a row's base is its lowest byte, or for
@@ -696,6 +751,12 @@ void merge(int64_t hi, int64_t lo, std::vector<int64_t> bases, std::vector<int64
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
+void merge_fast(int64_t hi, int64_t lo, std::vector<int64_t> bases, std::vector<int64_t> geo, int64_t blocks) {
+  merge_fast_kernel<<<(int)blocks, THREADS, 0, c10::cuda::getCurrentCUDAStream()>>>(
+      reinterpret_cast<const uint8_t*>(hi), reinterpret_cast<const uint8_t*>(lo), dst_of(bases, {}), geo_of(geo));
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
 void extract(int64_t out, std::vector<int64_t> bases, std::vector<int64_t> geo, int64_t rec_bytes, int64_t blocks) {
   TORCH_CHECK(geo.size() == 12 && geo[4] == KQ13 && geo[5] == KQ2, "this build encodes scale units of other K groups");
   extract_kernel<<<(int)blocks, THREADS, 0, c10::cuda::getCurrentCUDAStream()>>>(
@@ -705,6 +766,7 @@ void extract(int64_t out, std::vector<int64_t> bases, std::vector<int64_t> geo, 
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("stage", &stage); m.def("expand", &expand); m.def("merge", &merge); m.def("extract", &extract);
+  m.def("merge_fast", &merge_fast);
 }
 """
 _MOD = []
@@ -720,7 +782,8 @@ def _module():
             import sys
             sys.stderr.write("K31 K31_STAGER_SWAR: the stager's table loops are not as written: the table kernels\n")
             swar, src = False, source(False)
-        _MOD.append(load_inline(name=f"k31_stager2_{ARCH}" + ("_swar" if swar else ""), cpp_sources="",
+        # (the name says which kernels the source has: trees that share a build folder keep their builds apart)
+        _MOD.append(load_inline(name=f"k31_stager2_{ARCH}_mf" + ("_swar" if swar else ""), cpp_sources="",
                                 cuda_sources=src,
                                 extra_cuda_cflags=["-O3", "-std=c++20", f"-gencode=arch=compute_{ARCH},code=sm_{ARCH}"],
                                 verbose=False))
@@ -839,7 +902,8 @@ def _row(mod, row: int):
 def merge(hi_ptr: int, lo_ptr: int, mod, row: int, layout: dict, blocks: int = 32) -> None:
     """stager.merge: expert row `row` from its hi2 record (either format) and its lo2 record."""
     bases, six = _row(mod, row)
-    _module().merge(hi_ptr, lo_ptr, bases, geo(layout, False, six), blocks)
+    m = _module()
+    (m.merge_fast if MERGE_FAST else m.merge)(hi_ptr, lo_ptr, bases, geo(layout, False, six), blocks)
 
 
 def extract_hi2(mod, row: int, layout: dict, out: torch.Tensor, blocks: int = 152) -> None:

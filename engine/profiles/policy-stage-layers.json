@@ -1,0 +1,40 @@
+{
+ "note": "The default profile's policy since 2.0: policy-stage8.json's tiers (resident rows, the RTX band and the mean on every rank) with the copies from CPU memory spent by layer. Layers 12-35, where a missing pick costs the least (docs/sensitivity), copy the misses of ranks 0-2, at most 4 records a call; layers 1-11 and 61-71 those of ranks 0-3; the rest those of ranks 0-7; up to 16 records a call outside 12-35. policy-stage8.json copies ranks 0-7 in every layer, at most 6 records a call. K31_STAGE_ROWS and K31_STAGE_PRIOR bound and order the copies of the draft rows as with policy-stage8.json (needs K31_STAGE_SP=8 and K31_DECODE_SPLIT=1).",
+ "version": 1,
+ "env": {
+  "K31_BAND_FEED": "0.25",
+  "BAND_READAHEAD": "8",
+  "K31_STAGE_SP": "8"
+ },
+ "policies": {
+  "s8": {
+   "hit": "0-15",
+   "band": "0-15",
+   "stage": "0-7",
+   "mean": "0-15",
+   "band_cap": 8,
+   "stage_cap": 16
+  },
+  "s4": {
+   "hit": "0-15",
+   "band": "0-15",
+   "stage": "0-3",
+   "mean": "0-15",
+   "band_cap": 8,
+   "stage_cap": 16
+  },
+  "s3": {
+   "hit": "0-15",
+   "band": "0-15",
+   "stage": "0-2",
+   "mean": "0-15",
+   "band_cap": 8,
+   "stage_cap": 4
+  }
+ },
+ "default": "s8",
+ "layers": {
+  "1-11,61-71": "s4",
+  "12-35": "s3"
+ }
+}

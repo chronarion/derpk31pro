@@ -425,6 +425,17 @@ up() {
   for p in $MODEL $NATIVE ${DRAFTS:+$DRAFT} $HI2_DIR ${MEANS_DIR:+$MEANS_DIR}; do   # docker would create missing paths as root
     [ -e "$p" ] || { log "missing $p"; return 1; }
   done
+  # The decode kernels' libraries (since 2.0, docs/decode-kernels.md): a tree built before them says so here, not minutes
+  # into the start
+  _libs=
+  [ "${K31_KDA_CORE:-0}" = 1 ] && _libs="$_libs libkdacore.so"
+  [ "${K31_COMMIT_CUDA:-0}" = 1 ] && _libs="$_libs libkdacommit.so"
+  [ -n "${DRAFTS:-}" ] && [ "${K31_DRAFT_CAND:-0}" != 0 ] && _libs="$_libs libdraftcand.so"
+  if [ -d "$D/band" ]; then
+    for p in $_libs; do
+      [ -f "$D/band/$p" ] || { log "engine/band/$p is missing: this version has new kernels; run ./build.sh once more, then start again"; return 1; }
+    done
+  fi
   # K31_MM_ALLT=1 / K31_MM_FEW_COMBINE=1 (1.5, K: designs C1 / C3): the K build of the fork's two headers
   # (overlay/megamoe_k31_k: overlay/megamoe_k31's plus C1's and C3's blocks, a separate JIT instantiation of every
   # MegaMoE kernel); without the flags the fork's headers as they are (v1.4's)

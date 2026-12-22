@@ -103,25 +103,51 @@ BAND_RING = int(os.environ.get("K31_BAND_RING", "0") or 0)
 # layer's call): the target head, the sampler and the drafter, which read neither expert rows nor the maps, run beside
 # it instead of behind it (~0.1-0.2 ms per step). Every write still follows the forward that might read the old state,
 # and the next forward still follows every write.
-RES_STREAM = os.environ.get("K31_RES_STREAM", "0") == "1"
+# K31_RES_STREAM=2: as 1, and the drafter's graph replays do not join the tick's work: only the target model's next forward
+# does. The drafter reads no expert row and no map, so the merges and extracts (~0.28 ms a step with one conversation when
+# they run on the main stream, ahead of the target head) run beside the head, the sampler and the drafter (hook.py: the
+# speculator's propose runs with _NOJOIN set).
+RES_STREAM = os.environ.get("K31_RES_STREAM", "0") in ("1", "2")
+RES_STREAM_DRAFT = os.environ.get("K31_RES_STREAM", "0") == "2"
+_NOJOIN = [False]                    # set while the drafter proposes (K31_RES_STREAM=2): its replays skip the join
 
 
 def _install_join(res) -> None:
     """Wrap CUDAGraph.replay (outermost, so the replay timer does not count the wait): before a replay, the current
-    stream waits for the last tick's GPU work."""
+    stream waits for the last tick's GPU work (K31_RES_STREAM=2: not during the drafter's proposal)."""
     orig = torch.cuda.CUDAGraph.replay
     if getattr(orig, "_k31_join", False):
         return
 
     def replay(self, _orig=orig):
         ev = res.tick_ev
-        if ev is not None:
+        if ev is not None and not _NOJOIN[0]:
             torch.cuda.current_stream().wait_event(ev)
             res.tick_ev = None
         return _orig(self)
     replay._k31_join = True
     torch.cuda.CUDAGraph.replay = replay
 _LOG = lambda m: sys.stderr.write(f"K31 {m}\n")                  # noqa: E731
+
+
+def free_drafter(spec) -> bool:
+    """K31_RES_STREAM=2: the speculator's propose() runs with _NOJOIN set, so its graph replays do not wait for the tick's
+    work: the drafter reads no expert row and no map. False: wrapped before."""
+    if getattr(spec.propose, "_k31_nojoin", False):
+        return False
+    orig = spec.propose
+
+    def propose(*a, _orig=orig, **kw):
+        _NOJOIN[0] = True
+        try:
+            return _orig(*a, **kw)
+        finally:
+            _NOJOIN[0] = False
+    propose._k31_nojoin = True
+    spec.propose = propose
+    _LOG("K31_RES_STREAM=2: the residency's merges and extracts run beside the head, the sampler and the drafter; only "
+         "the target's next forward waits for them")
+    return True
 
 
 def price_table(path: str, idx) -> np.ndarray:

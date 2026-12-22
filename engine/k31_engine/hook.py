@@ -2005,6 +2005,12 @@ def _patch_runner(module) -> None:
                 raise RuntimeError("K31: K31_DRAFT_TOPP=1 and K31_DRAFT_ARGMAX=1 exclude each other; set one")
             from . import drafttopp
             drafttopp.bind(self, argmax=DRAFT_ARGMAX, forced=FORCE_DRAFTS, log=_LOG)
+        if os.environ.get("K31_DRAFT_CAND", "0") not in ("", "0"):   # docs/decode-kernels.md (after the top-p's bind)
+            from . import draftcand
+            draftcand.bind(self)
+        from . import residency as _rsd
+        if _rsd.RES_STREAM_DRAFT and spec is not None:   # K31_RES_STREAM=2: only the target's next forward waits for the tick
+            _rsd.free_drafter(spec)
         for name, m in self.model.named_modules():   # the target's BF16 LM head, for force.py's hidden-state references
             if type(m).__name__ == "ParallelLMHead" and "draft" not in name and "mtp" not in name:
                 LM_HEAD[0] = m.weight
@@ -2188,6 +2194,21 @@ def _join_window(cls, name) -> None:
 def _patch_kda(module) -> None:
     if WINDOW:
         _join_window(module.KimiK3DeltaAttention, "_forward")
+    from . import kdacore           # K31_KDA_CORE=1: the decode forwards' KDA core as one kernel (docs/decode-kernels.md)
+    why = ""
+    if WINDOW:                      # (its side-stream window is joined inside the _forward the core replaces)
+        why = "K31_DEFER / K31_WINDOW_TEST"
+    elif os.environ.get("K31_SSM_CHECK", "0") == "1":       # (that check reads vLLM's own verify kernel)
+        why = "K31_SSM_CHECK=1"
+    core = kdacore.ON and not why
+    if kdacore.ON and why:
+        _LOG(f"K31_KDA_CORE: off with {why}: vLLM's KDA kernels")
+    if core:
+        kdacore.patch(module)
+    if core or os.environ.get("K31_COMMIT_CUDA", "0") == "1":
+        from . import kdarows       # K31_KDA_ROWS (default 1): the core's and the commit's variant by the step's rows
+        kdarows.patch(sys.modules.get("vllm.models.kimi_k3.nvidia.kda_metadata")
+                      or importlib.import_module("vllm.models.kimi_k3.nvidia.kda_metadata"))
 
 
 def _patch_mla(module) -> None:
@@ -2827,6 +2848,11 @@ PATCHES = {TARGET: _patch_moe, "vllm.v1.worker.gpu_worker": _patch_worker,
 # server's process (effort.py): the checkpoint's chat template takes low, high and max and failed such a request with
 # HTTP 500
 PATCHES["vllm.renderers.kimi_k3"] = lambda m: __import__("k31_engine.effort", fromlist=["patch"]).patch(m)
+# K31_COMMIT_CUDA=1 (kdacommit.py; docs/decode-kernels.md): the KDA state commit and its convolution compaction as one CUDA
+# kernel at memory speed, in the place of the two Triton kernels
+if os.environ.get("K31_COMMIT_CUDA", "0") == "1":
+    PATCHES["vllm.models.kimi_k3.nvidia.ops.recoverssm"] = lambda m: __import__(
+        "k31_engine.kdacommit", fromlist=["patch"]).patch(m)
 # K31_KV_HOST=1 (k31.sh KV_HOST_GB=N): a second level of the prefix cache in host memory (kvtier.py). Its patches join
 # the table; one on a module that already has an entry runs after that entry.
 if os.environ.get("K31_KV_HOST", "0") == "1":
