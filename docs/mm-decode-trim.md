@@ -51,8 +51,9 @@ Each is built on the one before, so turning one off turns off what the profile p
 `MEGAMOE_FORK=`) turns off all three. Set them in `config.env` or in front of `k31.sh up`; without the RTX,
 `K31_MM_K2=1 K31_MM_K2D=1 K31_MM_LEAN=1` in front of `k31.sh up` turns them on. `k31.sh` names the build it serves ("MegaMoE: the K2D build
 (DRP_K2D 2, DRP_LEAN 15) from ...") and what stepped aside, and refuses what does not go together when the environment itself asks
-for it. Before the release that turns them on: the output bytes on a GPU at this service's sizes (174 to 506 experts a layer,
-1 to 300 rows: derpk31duo's `duo/ut_mmgate.sh` runs 230 and 506), then an A/B with the panel's cells.
+for it. Before the release that turns them on: the output bytes on a GPU, `engine/tests/fork/run_mm_bytes.sh OUT` on an idle GB300
+(about 5 minutes: 174, 223 and 506 experts a layer, every call of 1 to 64 rows as the answer steps' graphs and the prompt path
+launch it, and pieces of up to 4,096 rows, against 1.13's headers), then an A/B with the panel's cells.
 
 ## Checks
 
