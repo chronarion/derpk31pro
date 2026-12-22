@@ -1,6 +1,6 @@
 #!/bin/bash
 # engine/k31.sh with docker, curl and nvidia-smi stubbed: 2.0's decode settings in the shipped profiles. The profiles with
-# the RTX (default, fast, quality, quality8) turn the decode kernels on (K31_KDA_CORE, K31_COMMIT_CUDA, K31_DRAFT_CAND,
+# the RTX (default, fast, quality, quality8) turn the decode kernels on (K31_KDA_CORE, K31_COMMIT_CUDA, K31_DRAFT_CAND, K31_DSA_CHAIN,
 # K31_RES_STREAM=2 with K31_MERGE_FAST and 152-block merges) and MegaMoE's trims (K31_MM_K2, K31_MM_K2D, K31_MM_LEAN); the
 # profiles without it (nortx, fast-nortx, quality-nortx) keep 1.13's; default and quality8 take the copies from CPU memory
 # by layer (policy-stage-layers.json). Every value from the caller wins, so each lever can be switched off alone and all
@@ -37,7 +37,7 @@ cat > "$W/bin/docker" <<'EOS'
 echo "docker $*" >> "$STUB_LOG"
 if [ "$1" = run ]; then
   case "$*" in *band.sidecar*) k=band;; *) k=engine;; esac
-  echo "env $k CORE=${K31_KDA_CORE-unset} COMMIT=${K31_COMMIT_CUDA-unset} CAND=${K31_DRAFT_CAND-unset} STREAM=${K31_RES_STREAM-unset} MERGE=${K31_MERGE_FAST-unset},${K31_MERGE_BLOCKS-unset},${K31_EXTRACT_BLOCKS-unset} MM=${K31_MM_K2-unset},${K31_MM_K2D-unset},${K31_MM_LEAN-unset},${K31_MM_GATE_LATE-unset} POLICY=${K31_POLICY-unset}" >> "$STUB_LOG"
+  echo "env $k CORE=${K31_KDA_CORE-unset} COMMIT=${K31_COMMIT_CUDA-unset} CAND=${K31_DRAFT_CAND-unset} DSA=${K31_DSA_CHAIN-unset} STREAM=${K31_RES_STREAM-unset} MERGE=${K31_MERGE_FAST-unset},${K31_MERGE_BLOCKS-unset},${K31_EXTRACT_BLOCKS-unset} MM=${K31_MM_K2-unset},${K31_MM_K2D-unset},${K31_MM_LEAN-unset},${K31_MM_GATE_LATE-unset} POLICY=${K31_POLICY-unset}" >> "$STUB_LOG"
 fi
 case "$1" in run) echo fake-id;; inspect) if [ "${2:-}" = -f ]; then echo running; else exit 1; fi;; esac
 exit 0
@@ -59,7 +59,7 @@ has() { case "$RUN" in *"$1"*) return 0;; esac; return 1; }
 pass() { echo "PASS $*"; }
 fail() { echo "FAIL $*"; FAIL=1; }
 P=/engine/profiles
-ON="CORE=1 COMMIT=1 CAND=1 STREAM=2 MERGE=1,152,152 MM=1,1,1,unset" OFF="CORE=0 COMMIT=0 CAND=0 STREAM=0 MERGE=0,1216,1216 MM=0,0,0,unset"
+ON="CORE=1 COMMIT=1 CAND=1 DSA=1 STREAM=2 MERGE=1,152,152 MM=1,1,1,unset" OFF="CORE=0 COMMIT=0 CAND=0 DSA=0 STREAM=0 MERGE=0,1216,1216 MM=0,0,0,unset"
 on() { local s=$ON x; for x in "$@"; do s=$(echo "$s" | sed -E "s/${x%%=*}=[^ ]+/$x/"); done; echo "$s"; }      # ON but for these
 IN=/usr/local/lib/python3.12/dist-packages/vllm/third_party/deep_gemm/include/deep_gemm
 O=$W/repo/engine/overlay
@@ -72,7 +72,7 @@ mounts() {   # mounts BUILD: the two headers MegaMoE is compiled from
 expect() {   # expect CASE PROFILE "SETTINGS" POLICY BUILD [VAR=VALUE ...]: a start of PROFILE hands the engine exactly these
   local c=$1 p=$2 set=$3 want="env engine $3 POLICY=$P/$4" pol=$4 h=$5 a; shift 5
   run $c $p "$@"
-  for a in K31_KDA_CORE K31_COMMIT_CUDA K31_DRAFT_CAND K31_RES_STREAM K31_MERGE_FAST K31_EXTRACT_BLOCKS K31_POLICY; do
+  for a in K31_KDA_CORE K31_COMMIT_CUDA K31_DRAFT_CAND K31_DSA_CHAIN K31_RES_STREAM K31_MERGE_FAST K31_EXTRACT_BLOCKS K31_POLICY; do
     has "-e $a " || { fail "$c: $a is not passed to the engine"; return; }; done
   mounts $h || { fail "$c: not the $h headers: $(echo "$RUN" | grep -o "[^ ]*mega_moe[^ ]*" | head -1)"; return; }
   { [ "$RC" = 0 ] && [ "$ENG" = "$want" ]; } && pass "$c: $set, $pol, MegaMoE $h" || fail "$c (rc $RC): $ENG, not $want; $(echo "$OUT" | tail -1)"
@@ -91,12 +91,15 @@ expect no-policy default "$ON" policy-stage8.json lean K31_POLICY=$P/policy-stag
 expect no-core default "$(on CORE=0)" $L lean K31_KDA_CORE=0
 expect no-commit default "$(on COMMIT=0)" $L lean K31_COMMIT_CUDA=0
 expect no-cand default "$(on CAND=0)" $L lean K31_DRAFT_CAND=0
+expect no-dsa default "$(on DSA=0)" $L lean K31_DSA_CHAIN=0
 expect no-stream default "$(on STREAM=0 MERGE=0,1216,1216)" $L lean $NOMERGE
 expect no-lean default "$(on MM=1,1,0,unset)" $L k2d K31_MM_LEAN=0
 expect no-k2d default "$(on MM=1,0,0,unset)" $L k2 K31_MM_K2D=0
 expect no-k2 default "$(on MM=0,0,0,unset)" $L served K31_MM_K2=0
 grep -q "MegaMoE: the profile's K31_MM_K2D K31_MM_LEAN off" "$W/no-k2.out" && pass "  one line says what else went off" || fail "no-k2: $(grep MegaMoE "$W/no-k2.out")"
-expect all-off default "$OFF" policy-stage8.json served K31_POLICY=$P/policy-stage8.json K31_KDA_CORE=0 K31_COMMIT_CUDA=0 K31_DRAFT_CAND=0 $NOMERGE K31_MM_K2=0
+expect all-off default "$OFF" policy-stage8.json served K31_POLICY=$P/policy-stage8.json K31_KDA_CORE=0 K31_COMMIT_CUDA=0 K31_DRAFT_CAND=0 $NOMERGE K31_MM_K2=0 K31_DSA_CHAIN=0
+expect fp8i4 default "$(on DSA=0)" $L lean KV_FORMAT=fp8i4
+grep -q "decode path with KV_FORMAT=fp8i4 (K31_DSA_CHAIN needs fp8)" "$W/fp8i4.out" && pass "  one line says why" || fail "fp8i4: no line"
 # MegaMoE's other builds, asked for in the environment: the profile's three step aside
 expect k-build default "$(on MM=0,0,0,unset)" $L k K31_MM_ALLT=1
 expect no-fork default "$(on MM=0,0,0,unset)" $L none MEGAMOE_FORK=
@@ -117,7 +120,7 @@ for f in policy-stage-layers.json policy-stage8.json; do
 done
 # the libraries (a built tree has engine/band)
 mkdir -p "$W/repo/engine/band"
-LIBS="libkdacore.so libkdacommit.so libdraftcand.so"
+LIBS="libkdacore.so libkdacommit.so libdraftcand.so libdsaq.so"
 for f in $LIBS; do : > "$W/repo/engine/band/$f"; done
 run libs default
 [ "$RC" = 0 ] && pass "a built tree starts" || fail "libs (rc $RC): $(echo "$OUT" | tail -1)"

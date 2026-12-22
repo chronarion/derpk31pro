@@ -1,4 +1,4 @@
-// K31_KDA_CORE (docs/kda-core.md): a KDA layer's work between its two large projections as one kernel, on the heads
+// K31_KDA_CORE (docs/decode-kernels.md): a KDA layer's work between its two large projections as one kernel, on the heads
 // [h0, h0 + nh): f_b_proj, the short convolution, RecoverSSM's verify on FP32 states, the gated output norm. One block
 // of 256 threads per head and request (grid [nh, requests]). The outputs, the rolled convolution state and the verify
 // records are what vLLM's four kernels write (w8a16's f_b_proj, _causal_conv1d_update_kernel,
@@ -55,7 +55,7 @@ struct KdaArgs {                             // k31_engine/kdacore.py _Args has 
                                              // whose rows start out_g elements after the group's before (1,024: plain rows)
   unsigned long long *stamps;                // diagnostics: 8 times (ns) per block, or null: start, launch wait past, the
                                              // rows read, convolved, vectors, dot products, triangular systems, the norm
-  // by heads (docs/kda-heads.md): `out` is a send slot of the lockstep's exchange. A group's 8 heads are a message: the
+  // by heads (derpk31duo's docs/kda-heads.md): `out` is a send slot of the lockstep's exchange. A group's 8 heads are a message: the
   // last of its blocks to finish writes the trailer {0, 0, the plan word, seq = tag + 256 * *seq_ctr} behind the group's
   // rows (`payload` bytes, end to end) and rings the group's doorbell. bell null: no message
   uint8_t *bell;                             // group 0's ring-mode channel's doorbell (duolink.h duo_bell, then ring_k

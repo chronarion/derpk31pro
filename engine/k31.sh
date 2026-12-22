@@ -425,12 +425,18 @@ up() {
   for p in $MODEL $NATIVE ${DRAFTS:+$DRAFT} $HI2_DIR ${MEANS_DIR:+$MEANS_DIR}; do   # docker would create missing paths as root
     [ -e "$p" ] || { log "missing $p"; return 1; }
   done
+  # K31_DSA_CHAIN (since 2.0, k31_engine/dsachain.py) reads and writes FP8 index keys: KV_FORMAT=fp8i4 keeps 1.13's path
+  if [ "$KV_FORMAT" = fp8i4 ] && [ "${K31_DSA_CHAIN:-0}" = 1 ]; then
+    export K31_DSA_CHAIN=0
+    log "the sparse-attention layers: 1.13's decode path with KV_FORMAT=fp8i4 (K31_DSA_CHAIN needs fp8)"
+  fi
   # The decode kernels' libraries (since 2.0, docs/decode-kernels.md): a tree built before them says so here, not minutes
   # into the start
   _libs=
   [ "${K31_KDA_CORE:-0}" = 1 ] && _libs="$_libs libkdacore.so"
   [ "${K31_COMMIT_CUDA:-0}" = 1 ] && _libs="$_libs libkdacommit.so"
   [ -n "${DRAFTS:-}" ] && [ "${K31_DRAFT_CAND:-0}" != 0 ] && _libs="$_libs libdraftcand.so"
+  [ "${K31_DSA_CHAIN:-0}" = 1 ] && _libs="$_libs libdsaq.so"
   if [ -d "$D/band" ]; then
     for p in $_libs; do
       [ -f "$D/band/$p" ] || { log "engine/band/$p is missing: this version has new kernels; run ./build.sh once more, then start again"; return 1; }

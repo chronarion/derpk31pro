@@ -1,4 +1,4 @@
-// K31_DRAFT_CAND (docs/draft-candidates.md): the DSpark drafter's last stage on candidates instead of the whole vocabulary.
+// K31_DRAFT_CAND (docs/decode-kernels.md): the DSpark drafter's last stage on candidates instead of the whole vocabulary.
 //
 //   k_select  per request and slice of 512 consecutive tokens: for each of the four draft positions 16 of the largest base
 //             logits (BF16) and their places: the top 16 but for the last of them, which are told apart to 1/16 of an

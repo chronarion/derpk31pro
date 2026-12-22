@@ -65,6 +65,8 @@ from vllm.models.kimi_k3.nvidia.ops.dsa_indexer import (_FP8_DTYPE, _FP8_MAX, _U
                                                          _ue8m0_scale)
 from vllm.models.kimi_k3.nvidia.ops.dsa_indexer_mxfp4 import _mxfp4_k_insert, _mxfp4_quant
 
+from . import dsachain
+
 MAX_ROWS = int(os.environ.get("K31_DSA_FUSED_ROWS", "64"))
 PARTS = os.environ.get("K31_DSA_FUSED_PARTS", "AMBC").upper()
 # K31_DSA_WKV_EARLY=1 (with part A): the indexer's merged key / weights projection (wkv_index: a BF16 GEMM, cuBLAS
@@ -80,6 +82,7 @@ _ON["M"] = _ON["M"] and _ON["A"]
 _STATE: dict = {"lut": None, "mx": True, "stock": False, "log": None, "checked": 0, "bad": 0}
 _PEND: dict = {"q": None, "pad": None}           # one-shot hand-offs into vLLM's indexer score and the MLA backend
 _ORIG: dict = {}
+LAYERS: list = []                                # the bound DSA layers (dsachain.prepare takes them before graph capture)
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -391,6 +394,7 @@ def bind(model, log) -> None:
             skipped[why] = skipped.get(why, 0) + 1
             continue
         install(m.mla_attn)
+        LAYERS.append(m.mla_attn)
         dev = m.mla_attn.mla_attn.W_UK_T.device
         n += 1
     if n:
@@ -502,6 +506,10 @@ def _breakable() -> bool:
 def _fused_forward(self, positions, hidden_states, ready):
     """vLLM's wrapper forward for this configuration, call for call, with parts A / M / C in place of the small
     kernels (B sits in the MLA layer's forward_impl)."""
+    if dsachain.ON and not CHECK:                        # K31_DSA_CHAIN: a uniform decode step of a prepared shape
+        y = dsachain.forward(self, hidden_states, ready)
+        if y is not None:
+            return y
     fc, imeta, mslot = ready
     ix, layer = self.indexer, self.mla_attn
     wkv_ev = None

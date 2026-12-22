@@ -14,6 +14,7 @@ import torch
 
 DEFAULT = "in_proj_qkvgfab,f_b_proj,self_attn.o_proj,shared_experts,routed_expert_down_proj,routed_expert_up_proj"
 _N = [0, 0, 0]
+DSA_CHAIN = os.environ.get("K31_DSA_CHAIN", "0") == "1"
 # Humming weight formats (inputs stay BF16: W*A16, no activation quant kernels)
 FORMATS = {
     "fp6": {"dtype": "float6e2m3", "scale_dtype": "float8e8m0", "group_size": 32, "weight_scale_type": "group"},
@@ -56,6 +57,9 @@ def install(log) -> None:
         prefix = getattr(layer, "prefix", "")
         fmt = _format(prefix)
         if fmt is None:
+            if DSA_CHAIN and "dsa_indexer.wq_index" in prefix:    # (the decode chain's int8 copy, 6.3 MB a layer: dsachain.py)
+                from . import w8i
+                layer._k31_wq8 = w8i.I8W(self.get_weight_for_quantization(layer))
             return orig_pw(self, layer)
         if fmt == "mxfp4dg":                 # W4A8 through DeepGEMM's FP8 x FP4 GEMM (mxfp4dg.py)
             from . import mxfp4dg

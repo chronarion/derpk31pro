@@ -2034,6 +2034,7 @@ def _patch_runner(module) -> None:
     if orig_capture is not None:
         def capture_model(self, *a, **kw):
             from .residency import CAPTURE_DRAIN_S
+            _dsa_chain(self)
             held = _RES[0].hold if _RES else True
             if _RES and CAPTURE_DRAIN_S > 0:
                 n, dt = _RES[0].drain()
@@ -2223,6 +2224,23 @@ def _patch_dsa(module) -> None:
         _gate_side(module)
     from . import rowslice          # K31_DSA_ROW_SLICE (runtime flag): a prompt chunk's sparse attention in row slices
     rowslice.install_dsa()
+
+
+def _dsa_chain(runner) -> None:
+    """K31_DSA_CHAIN=1 (dsachain.py): the DSA layers' decode chains, built with the KV cache there and before graph capture."""
+    if os.environ.get("K31_DSA_CHAIN", "0") != "1":
+        return
+    from . import dsachain
+    why = "K31_DSA_FUSED=0" if not DSA_FUSED else "K31_DEFER / K31_WINDOW_TEST" if WINDOW else ""
+    if not why:
+        from . import dsa_fused
+        why = "K31_DSA_FUSED_CHECK" if dsa_fused.CHECK else ""
+    if why:
+        _LOG(f"K31_DSA_CHAIN: off with {why}")
+        return
+    spec = getattr(runner, "speculative_config", None)
+    dsachain.prepare(dsa_fused.LAYERS, runner.scheduler_config.max_num_seqs,
+                     getattr(spec, "num_speculative_tokens", 0) or 0 if spec is not None else 0, _LOG)
 
 
 def _gate_join() -> None:

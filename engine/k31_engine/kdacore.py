@@ -11,7 +11,7 @@ A layer takes the path when its parts are the served ones (checked at its first 
 with the Triton kernels (FP32 states), no convolution bias, a bounded gate, f_b_proj in W8A16 on the split-K kernel,
 the states' strides as vLLM allocates them.
 
-csrc/kdacore.cu is derpk31duo's file unchanged: its fields for a decode split over two stations stay null here."""
+csrc/kdacore.cu is derpk31duo's file (its comments name this repository's document): its fields for a decode split over two stations stay null here."""
 import ctypes
 import os
 import sys

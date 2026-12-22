@@ -1,4 +1,4 @@
-// K31_COMMIT_CUDA (docs/kda-commit.md): RecoverSSM's state commit for every KDA layer in one kernel: each head's FP32
+// K31_COMMIT_CUDA (docs/decode-kernels.md): RecoverSSM's state commit for every KDA layer in one kernel: each head's FP32
 // state with the accepted tokens folded in, and the convolution states' compaction. It takes the place of vLLM's two
 // Triton kernels (_commit_kda_state_kernel, 26,496 programs, and _compact_conv_state_kernel, 9,936); the plan kernel
 // before them is vLLM's.
@@ -295,7 +295,7 @@ int kdacommit_args_size(void) { return (int)sizeof(Args); }
 int kdacommit_smem(int q) { return (int)(q <= 5 ? sizeof(Sm<5>) : q <= 6 ? sizeof(Sm<6>) : sizeof(Sm<8>)); }
 
 // at most q tokens per request (q <= 8: the shared memory's room, 229,468 bytes at 8 of the 232,448 a block may take),
-// on `blocks` SMs. q = 7 and 8: the copy drafts' 8-row steps (docs/copy-drafts.md)
+// on `blocks` SMs. q = 7 and 8: the copy drafts' 8-row steps (derpk31duo's docs/copy-drafts.md)
 int kdacommit_launch(void *stream, const void *args, int blocks, int q) {
   const Args *a = (const Args *)args;
   if (blocks < 1 || q < 1 || q > 8 || a->reqs < 1 || a->reqs > MAXR || a->nh < 1 || a->h0 < 0 ||
