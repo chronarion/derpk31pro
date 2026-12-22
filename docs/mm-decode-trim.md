@@ -17,7 +17,7 @@ change that; all keep the answers bit for bit, since each expert's arithmetic an
 | `K31_MM_GATE_LATE=1` (with `K31_MM_K2D=1`) | in a call of under 10 experts, the pairs of multiprocessors do not wait for the one whose SM the RTX's request still holds |
 
 Each is a build of its own (`engine/overlay/megamoe_k31_k2`, `megamoe_k31_k2d`, and copies of the latter with a line in front under
-`STATE`), so the first start with one compiles about 200 kernels: 10 to 15 minutes more. `engine/overlay/make_k2.py` and `make_k2d.py`
+`STATE`), so the first start with one compiles about 550 kernels, one for each layer and size of call: 15 to 20 minutes more. `engine/overlay/make_k2.py` and `make_k2d.py`
 write the headers and say what every edit does. A prompt piece of more than a few hundred rows runs the K2 build's code whichever of
 the last three is on.
 
