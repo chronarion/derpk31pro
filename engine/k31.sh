@@ -444,6 +444,69 @@ up() {
     [ -n "${MEGAMOE_FORK:-}" ] || { log "K31_MM_ALLT / K31_MM_FEW_COMBINE need MEGAMOE_FORK=1 (C1 / C3 are built into the fork's headers)"; return 1; }
     FORK_INC=$D/overlay/megamoe_k31_k/include/deep_gemm
   fi
+  # K31_MM_K2=1 (from DerpK31Duo; docs/mm-decode-trim.md): the K2 build of the fork's two headers (overlay/megamoe_k31_k2:
+  # the served headers plus K2's bit-equal trims, DRP_K2 13 = the fair-wave skip, the walk, the combine without its poll; a
+  # separate JIT instantiation of every MegaMoE kernel). K31_MM_K2_BITS=N serves other bits (a copy of the K2 kernel
+  # header with "#define DRP_K2 N" in front, in $STATE/megamoe_k2_bN)
+  if [ "${K31_MM_K2:-0}" = 1 ]; then
+    [ -n "${MEGAMOE_FORK:-}" ] || { log "K31_MM_K2 needs MEGAMOE_FORK=1 (K2 is built into the fork's headers)"; return 1; }
+    [ "$FORK_INC" = "$D/overlay/megamoe_k31/include/deep_gemm" ] || { log "K31_MM_K2 and the K build (K31_MM_ALLT / K31_MM_FEW_COMBINE) are separate builds"; return 1; }
+    FORK_INC=$D/overlay/megamoe_k31_k2/include/deep_gemm
+    if [ -n "${K31_MM_K2_BITS:-}" ]; then
+      [[ "$K31_MM_K2_BITS" =~ ^[0-9]+$ ]] && [ "$K31_MM_K2_BITS" -le 15 ] || { log "K31_MM_K2_BITS=$K31_MM_K2_BITS: 0-15"; return 1; }
+      local _k2=$STATE/megamoe_k2_b$K31_MM_K2_BITS
+      mkdir -p $_k2/impls $_k2/scheduler || return 1
+      { echo "#define DRP_K2 $K31_MM_K2_BITS"; cat $FORK_INC/impls/sm100_fp8_fp4_mega_moe_situ.cuh; } > $_k2/impls/sm100_fp8_fp4_mega_moe_situ.cuh || return 1
+      cp $FORK_INC/scheduler/mega_moe.cuh $_k2/scheduler/mega_moe.cuh || return 1
+      FORK_INC=$_k2
+    fi
+    log "MegaMoE: the K2 build (DRP_K2 ${K31_MM_K2_BITS:-13}) from $FORK_INC"
+  fi
+  # K31_MM_K2D=1 (from DerpK31Duo; docs/mm-decode-trim.md): the K2D build (overlay/megamoe_k31_k2d: K2's headers with less
+  # code on a decode call's path, in the decode instantiations alone (BLOCK_M 16 / 32); the same tasks and bits; DRP_K2D 2
+  # = the task lookup by chunk totals; a separate JIT instantiation of every MegaMoE kernel). On K2 (K31_MM_K2=1).
+  # K31_MM_K2D_BITS=N serves other bits (a copy of the K2D kernel header with "#define DRP_K2D N" in front, in
+  # $STATE/megamoe_k2d_bN). K31_MM_GATE_LATE=N (0-8, off by default; with K31_MM_K2D=1): in a small answer step no pair of
+  # SMs takes a second task before every pair has its first; with N all but N pairs are enough, so the pair whose SM the
+  # RTX's request still holds is not waited for. K31_MM_LEAN=1 (off by default; with K31_MM_K2D=1): an answer step's call
+  # starts without the round trips to GPU memory that it does not need (overlay/make_k2d.py says which). The same bits with
+  # either; each is the same headers with "#define DRP_GATE_LATE N" or "#define DRP_LEAN 15" in front, in
+  # $STATE/megamoe_k2d_gN, _l, _gN_l (after _bB with K31_MM_K2D_BITS=B)
+  case "${K31_MM_GATE_LATE:-0}" in
+    [0-8]) ;;
+    *) log "K31_MM_GATE_LATE=$K31_MM_GATE_LATE: 0-8 (pairs of SMs the expert program's first wave does not wait for; 0: off)"; return 1 ;;
+  esac
+  case "${K31_MM_LEAN:-0}" in
+    0|1) ;;
+    *) log "K31_MM_LEAN=$K31_MM_LEAN: 1 (the expert program's start without round trips it does not need) or 0 (off)"; return 1 ;;
+  esac
+  if [ "${K31_MM_K2D:-0}" = 1 ]; then
+    [ "${K31_MM_K2:-0}" = 1 ] || { log "K31_MM_K2D needs K31_MM_K2=1 (K2D is the K2 build with the decode trims)"; return 1; }
+    [ -z "${K31_MM_K2_BITS:-}" ] || { log "K31_MM_K2D and K31_MM_K2_BITS are separate builds"; return 1; }
+    FORK_INC=$D/overlay/megamoe_k31_k2d/include/deep_gemm
+    local _k2dd="" _k2d=$STATE/megamoe_k2d
+    if [ -n "${K31_MM_K2D_BITS:-}" ]; then
+      [[ "$K31_MM_K2D_BITS" =~ ^([0-9]|1[0-5])$ ]] || { log "K31_MM_K2D_BITS=$K31_MM_K2D_BITS: 0-15 (bit 8: the warm pass)"; return 1; }
+      _k2dd="#define DRP_K2D $K31_MM_K2D_BITS"$'\n' _k2d=${_k2d}_b$K31_MM_K2D_BITS
+    fi
+    if [ "${K31_MM_GATE_LATE:-0}" != 0 ]; then
+      _k2dd="$_k2dd#define DRP_GATE_LATE $K31_MM_GATE_LATE"$'\n' _k2d=${_k2d}_g$K31_MM_GATE_LATE
+    fi
+    if [ "${K31_MM_LEAN:-0}" = 1 ]; then _k2dd="$_k2dd#define DRP_LEAN 15"$'\n' _k2d=${_k2d}_l; fi
+    if [ -n "$_k2dd" ]; then
+      mkdir -p $_k2d/impls $_k2d/scheduler || return 1
+      { printf '%s' "$_k2dd"; cat $FORK_INC/impls/sm100_fp8_fp4_mega_moe_situ.cuh; } > $_k2d/impls/sm100_fp8_fp4_mega_moe_situ.cuh || return 1
+      cp $FORK_INC/scheduler/mega_moe.cuh $_k2d/scheduler/mega_moe.cuh || return 1
+      FORK_INC=$_k2d
+    fi
+    log "MegaMoE: the K2D build (DRP_K2D ${K31_MM_K2D_BITS:-2}$([ "${K31_MM_GATE_LATE:-0}" = 0 ] || echo ", DRP_GATE_LATE $K31_MM_GATE_LATE")$([ "${K31_MM_LEAN:-0}" = 0 ] || echo ", DRP_LEAN 15")) from $FORK_INC"
+  elif [ -n "${K31_MM_K2D_BITS:-}" ]; then
+    log "K31_MM_K2D_BITS needs K31_MM_K2D=1"; return 1
+  elif [ "${K31_MM_GATE_LATE:-0}" != 0 ]; then
+    log "K31_MM_GATE_LATE needs K31_MM_K2D=1 (it is built into the K2D headers)"; return 1
+  elif [ "${K31_MM_LEAN:-0}" != 0 ]; then
+    log "K31_MM_LEAN needs K31_MM_K2D=1 (it is built into the K2D headers)"; return 1
+  fi
   # K31_INPROJ_DIR (docs/inproj-file.md, k31_engine/inprojfile.py): a folder with the KDA input projections' MXFP4 codes
   # made ahead of time (manifest.json and one file per layer), instead of the plain cast at load. Mounted read-only at
   # /inproj; its manifest's SHA-256 goes to the engine as K31_INPROJ_SHA (the engine checks every file against the
