@@ -449,7 +449,7 @@ def section_same():
             for r in range(T):                                 # (dsa_fused's positions as rows of the MLA cache)
                 i = ids[r][ids[r] >= 0].long()
                 phys = mm.block_table[r // Q][i // PAGE].long() * c.block_rows + i % PAGE
-                share.append(float(torch.isin(got[r][:int(cnt[r])].long(), phys).float().mean()))
+                share.append(int(torch.isin(got[r][:int(cnt[r])].long(), phys).sum()) / int(cnt[r]))   # (a float32 mean of ones can read 0.99999994)
             near = rel(y, ref)
             if ctx <= TOPK:
                 check("  every position selected, the output", min(share) == 1.0 and near < 0.05, f"relative difference {near:.1e}")
