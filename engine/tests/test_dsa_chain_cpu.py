@@ -7,7 +7,8 @@ a prepared shape is taken, every other call is not; (5) run(): the index branch 
 g_proj behind the query kernel on another, the attention waits for the first, W_UV with the gate for the second, o_proj is
 last; calls of more than 8 rows are launches of 8, 8 and the rest at the right addresses; FlashInfer is told of 56
 processors in small steps only; (6) prepare(): refused layers and failures keep dsa_fused's path, with a line; (7)
-dsa_fused asks the chain first and the hook builds it before graph capture, or says why not; (8) vLLM's own classes have the
+dsa_fused asks the chain first and the hook builds it before graph capture, or says why not; (8) the loader makes the int8
+copy of wq; (9) vLLM's own classes have the
 names and arguments used here.
    python3 tests/test_dsa_chain_cpu.py      (in the image; "DSA CHAIN CPU: ALL PASS")"""
 import contextlib
@@ -421,7 +422,32 @@ check("... and says why it does not", not asked and "off with K31_DEFER" in told
 src = inspect.getsource(H._patch_runner)
 check("... before graph capture", src.index("_dsa_chain(self)") < src.index("return orig_capture(self, *a, **kw)"))
 
-# ---- 8. vLLM's own classes
+# ---- 8. the loader (fp6.py): wq's int8 copy beside vLLM's FP8 weight, for the indexers alone
+from vllm.model_executor.layers.quantization.online import fp8 as of  # noqa: E402
+
+from k31_engine import fp6  # noqa: E402
+
+cls, kept = of.Fp8PerBlockOnlineLinearMethod, []
+cls.process_weights_after_loading = lambda self, lay_: kept.append(lay_.prefix)     # (vLLM's own needs a GPU)
+fp6.install(log.append)
+weights = (torch.randn(4096, 1536) * 1536 ** -0.5).to(bf16)
+method = types.SimpleNamespace(get_weight_for_quantization=lambda lay_: weights)
+got = []
+for on_, pre in ((True, "model.layers.3.self_attn.dsa_indexer.wq_index"), (True, "model.layers.3.self_attn.other"),
+                 (False, "model.layers.3.self_attn.dsa_indexer.wq_index")):
+    lay_ = types.SimpleNamespace(prefix=pre)
+    fp6.DSA_CHAIN = on_
+    cls.process_weights_after_loading(method, lay_)
+    got.append(getattr(lay_, "_k31_wq8", None))
+fp6.DSA_CHAIN = True
+near = 1.0
+if got[0] is not None:
+    near = float(((w8i.unpack(got[0].q, 4096, 1536, 4).float() - 128) * got[0].s[:, None] - weights.float()).norm() / weights.float().norm())
+check("fp6.py: an int8 copy of the index query's weights with the chain on, vLLM's own FP8 weight as before", got[0] is not None
+      and (got[0].N, got[0].K, got[0].spw) == (4096, 1536, 4) and near < 0.02 and got[1:] == [None, None] and len(kept) == 3,
+      f"relative {near:.4f}")
+
+# ---- 9. vLLM's own classes
 sys.modules[name], dsa_pkg.indexer = real_up, real_up
 sig = list(inspect.signature(real_up.FusedIndexer.__init__).parameters)
 run = list(inspect.signature(real_up.FusedIndexer.run).parameters)
