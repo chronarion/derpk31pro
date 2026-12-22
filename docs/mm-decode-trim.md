@@ -46,8 +46,9 @@ the experts and the request alone is late.
 
 In `config.env` or in front of `k31.sh up`: `K31_MM_K2=1 K31_MM_K2D=1 K31_MM_LEAN=1`. `k31.sh` names the build it serves ("MegaMoE: the
 K2D build (DRP_K2D 2, DRP_LEAN 15) from ...") and refuses combinations that do not go together. Before a release turns them on: the
-output bytes on a GPU at this service's sizes (174 to 506 experts a layer, 1 to 300 rows: derpk31duo's `duo/ut_mmgate.sh` runs 230
-and 506), then an A/B with the panel's cells.
+output bytes on a GPU, `engine/tests/fork/run_mm_bytes.sh OUT` on an idle GB300 (about 5 minutes: 174, 223 and 506 experts a layer,
+every call of 1 to 64 rows as the answer steps' graphs and the prompt path launch it, and pieces of up to 4,096 rows, against the
+headers served today), then an A/B with the panel's cells.
 
 ## Checks
 
