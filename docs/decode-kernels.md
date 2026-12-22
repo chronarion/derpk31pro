@@ -2,7 +2,8 @@
 
 Status: on in the profiles with the RTX since 2.0 (`fast.env`; `default`, `quality` and `quality8` start from it), off in those
 without it, where they are not measured. The CPU checks pass; not measured in this service yet. [meas] = measured, [est] = an
-estimate. The kernels come from derpk31duo, the same model on two DGX Stations, where all of them are served.
+estimate. The kernels come from derpk31duo, the same model on two DGX Stations, where they are served (the sparse-attention layers' in
+another form there: each station computes half of the heads).
 
 One conversation's decode step (4 drafted tokens) takes 32.7 ms in `default` and 24.6 ms in `fast` [meas, 1.13]. Five parts of it now
 run in fewer, shorter kernels, or beside other work instead of in front of it. None of them changes which experts serve a token.
