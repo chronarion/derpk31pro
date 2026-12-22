@@ -11,13 +11,14 @@
 #   build/sidecar/  the RTX band sidecar's libraries: librtxband.so, librtxband_svc.so (RTX PRO 6000, sm_120a; and
 #                   librtxband_k2.so, librtxband_svc_k2.so for hi2-k2 record stores), libbandhost.so,
 #                   librtxband_gb300.so
-# usage: ./build.sh            (IMG overrides the image; CPUS=4-11: the cores the build container may use)
+# usage: ./build.sh            (IMG overrides the image; beside a running service: CPUS=4-11 NICE=19 ./build.sh, the cores
+#                              the build may use and its priority)
 set -eu
 REPO=$(cd "$(dirname "$0")" && pwd)
 IMG=${IMG:-vllm/vllm-openai:kimi-k31}
 mkdir -p "$REPO/engine/band" "$REPO/build/sidecar" "$REPO/build/k31i8" "$REPO/build/inc"
 docker run --rm --network none ${CPUS:+--cpuset-cpus $CPUS} --user "$(id -u):$(id -g)" -e HOME=/tmp -v "$REPO":/repo -w /repo \
-  --entrypoint bash "$IMG" -c '
+  --entrypoint nice "$IMG" -n "${NICE:-0}" bash -c '
 set -eu
 GB="-gencode arch=compute_103a,code=sm_103a"
 echo "sidecar libraries"
