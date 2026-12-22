@@ -4,6 +4,8 @@ with the engine's own kernels (the int8 GEMVs, CUTLASS's FP8 gate, DeepGEMM's wq
 attention) and random weights. No model, no server.
    engine/tests/run_unit.sh dsachain test_dsa_chain.py [SECTIONS="q same graph pad speed"] [SHAPES="5x5 10x5 20x5"]
        (about 4 minutes; ~6 GB of HBM; engine/band built)
+   ... SECTIONS="same speed" SHAPES=5x5 MAXCTX=1048576 SAME="20000 262100 1048500" CTXS="100000 262100 1048500"
+       (contexts up to a million tokens, as with CONTEXT=1M: about 2 minutes; ~8 GB of HBM)
 Sections:
   q      the two query kernels against the kernels they replace: the attention's query, the indexer's query and its head
          weights, the new rows of both caches
@@ -49,11 +51,14 @@ T, Q = SHAPES[0]
 MAXR = max(t for t, _ in SHAPES)
 HID, QR, KVR, PE, NH, QK = 7168, 1536, 512, 64, 96, 192
 NP = QR + KVR + PE
-NL, PAGE, BLOCKS, USED = 6, 16384, 40, (37, 12, 5, 30, 21, 8, 2, 33)
-TOPK, MAXLEN, CTXMAX = 2048, 262144, 8 * 16384
+NL, PAGE = 6, 16384
+PAGES = int(os.environ.get("MAXCTX") or 8 * PAGE) // PAGE    # (the longest context, in pages of the MLA cache: 8 to 64)
+BLOCKS, USED = (40, (37, 12, 5, 30, 21, 8, 2, 33)) if PAGES == 8 else (70, tuple((i * 37 + 11) % 67 for i in range(PAGES)))
+TOPK, MAXLEN, CTXMAX = 2048, max(262144, PAGES * PAGE), PAGES * PAGE
 SECTIONS = (os.environ.get("SECTIONS") or "q same graph pad speed").split()
 CALLS = 24
 CTXS = tuple(int(v) for v in (os.environ.get("CTXS") or "1500 20000 100000").split())
+SAME = tuple(int(v) for v in (os.environ.get("SAME") or "700 1500 6000 20000").split())
 fails = []
 gen = torch.Generator(device=dev).manual_seed(1221)
 
@@ -429,7 +434,7 @@ def section_q():
 def section_same():
     for t, q in SHAPES:
         shape(t, q)
-        for ctx in (700, 1500, 6000, 20000):
+        for ctx in SAME:
             im, mm, mslot = use(ctx)
             w, x = WS[1], (0.5 * randn(T, HID)).to(bf16)
             ref = today(w, x, ctx).clone()

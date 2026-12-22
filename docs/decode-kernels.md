@@ -1,8 +1,8 @@
 # The decode step's own kernels
 
 Status: on in the profiles with the RTX since 2.0 (`fast.env`; `default`, `quality` and `quality8` start from it), off in those
-without it, where they are not measured. The CPU checks pass; not measured in this service yet. [meas] = measured, [est] = an
-estimate. The kernels come from derpk31duo, the same model on two DGX Stations, where they are served (the sparse-attention layers' in
+without it, where they are not measured. Each kernel's unit test passes on the GB300 (12-22), and the README's "What 2.0
+measured" has the service's numbers with all of them on. [meas] = measured, [est] = an estimate. The kernels come from derpk31duo, the same model on two DGX Stations, where they are served (the sparse-attention layers' in
 another form there: each station computes half of the heads).
 
 One conversation's decode step (4 drafted tokens) takes 32.7 ms in `default` and 24.6 ms in `fast` [meas, 1.13]. Five parts of it now
@@ -49,10 +49,10 @@ lines that meet at the attention:
 The output gate's own projection holds 96 of the 152 multiprocessors while it runs, so the scorer and the attention are told to use
 56 (`K31_DSA_SCORE_SMS`, `K31_DSA_ATTN_SMS`; the attention in steps of up to 6 rows): then all three run at once.
 
-| us a layer, one conversation [meas, derpk31duo's unit] | 1,500 tokens | 20,000 | 100,000 |
-|---|---|---|---|
-| before | 103.2 | 115.3 | 115.7 |
-| with the chain | 74.9 | 84.0 | 93.6 |
+| us a layer, one conversation [meas, the unit] | 1,500 tokens | 20,000 | 100,000 | 262,000 | 1,048,500 |
+|---|---|---|---|---|---|
+| before | 103.2 | 115.1 | 115.6 | 131.8 | 280.1 |
+| with the chain | 74.9 | 83.7 | 93.4 | 111.2 | 254.0 |
 
 What changes in the numbers: the two new kernels give the bits of the kernels they replace. The index's two small projections are
 int8 now (they were FP8 and BF16), so past 2,048 tokens the last few of the 2,048 positions picked can differ. FlashInfer's attention

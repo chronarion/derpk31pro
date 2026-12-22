@@ -2,7 +2,7 @@
 
 Status: `K31_MM_K2`, `K31_MM_K2D` and `K31_MM_LEAN` are on in the profiles with the RTX since 2.0 (`fast.env`; `default`, `quality` and
 `quality8` start from it) and off in those without it, where they are not measured; `K31_MM_GATE_LATE` is off everywhere. The CPU
-checks pass; not measured in this service yet. The headers are derpk31duo's, byte for byte, where the first two builds are served
+checks pass, and on the GB300 every output byte is the untrimmed build's (12-22, `tests/fork/run_mm_bytes.sh`). The headers are derpk31duo's, byte for byte, where the first two builds are served
 since its 1.9. [meas] = measured, [est] = an estimate.
 
 The experts that stay exact are computed by MegaMoE, a kernel that DeepGEMM compiles for each layer. In an answer step (5 to 40
