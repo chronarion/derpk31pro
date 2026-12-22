@@ -58,7 +58,7 @@ What changes in the numbers: the two new kernels give the bits of the kernels th
 int8 now (they were FP8 and BF16), so past 2,048 tokens the last few of the 2,048 positions picked can differ. FlashInfer's attention
 scales its 8-bit weights in parts of a row's positions; on 56 processors a row has fewer parts, so they round in other groups (about
 1% of the attention's output between two other counts of parts [meas, derpk31duo's unit]; `K31_DSA_ATTN_SMS=0` keeps 1.13's). The gate
-rounds once instead of twice. The chain uses about 8 MB of GPU memory more a layer.
+rounds once instead of twice. In the service 394 MiB less GPU memory is free with the chain [meas]: FlashInfer's workspace, which it needs before the graphs are captured.
 
 It takes decode steps in which every conversation brings the same number of rows, up to 20 (`K31_DSA_CHAIN_ROWS`, at most 24). Prompts,
 mixed steps and `KV_FORMAT=fp8i4` keep 1.13's path.
