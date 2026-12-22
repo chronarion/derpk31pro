@@ -5,6 +5,17 @@ answered right (average of three runs; Moonshot reports 94.2%, 186.5 of 198), at
 conversation and 138 for four at once, reading prompts at 3,800 to 4,100 tokens per second. A `fast` profile trades
 some of that closeness for about 111 tokens per second.
 
+**New in 2.0.1:** the RTX PRO 6000 rests while nothing is being answered.
+
+- The program on the RTX that computes its experts used to look for work without a pause, so the card of an idle station
+  ran at 100% and drew about 114 W. Now it stops after 30 seconds without a request being worked on, and the card goes
+  down to about 15 W. The next request starts it again, and its first words come as fast as without the rest. Answers and
+  speeds are 2.0's.
+- Contributed by [cclee](https://github.com/cclee) (pull request
+  [#3](https://github.com/chronarion/derpk31pro/pull/3)). `K31_BAND_IDLE_S=0` turns it off.
+
+**Upgrading from 2.0:** pull and restart. Nothing to build or download.
+
 **New in 2.0:** `default` answers 19% faster, as close to the official model as before; `fast` gains 11%.
 
 - **Copies where they count** (`default`): when a token needs an expert that is not in GPU memory, the GB300 can copy it
@@ -36,17 +47,6 @@ and takes 15 to 20 minutes longer, once. One line of settings brings back 1.13's
   profiles' own settings do not change.
 
 `K31_PROMPT_FOLD=0` brings back 1.12's behaviour.
-
-**New in 1.12:** the rows of long prompts closer to the official model, at the same speed.
-
-- **Prompts** (`default` and `fast`): while a prompt is read, the experts it needs now move into GPU memory first in the
-  layers where a 2-bit copy costs the most, several at a time, instead of one per layer in turn ([How experts are chosen
-  for GPU memory](#how-experts-are-chosen-for-gpu-memory)). Over the last 4,097 tokens of six long prompts on `default`,
-  the rows inside the prompts read KLD 0.0564 against 0.0597 and 0.0585 for two starts without it the same day (0.0432
-  against 0.0457 and 0.0456 over all of those tokens; the decoded rows 0.0325 against 0.0343 and 0.0352); speed
-  unchanged (decode and prompts within 1%, inside the two starts' own spread).
-
-`K31_RES_PROMPT_PRICE=0` brings back 1.11's behaviour.
 
 Notes on earlier versions are in the [release notes](https://github.com/chronarion/derpk31pro/releases).
 
@@ -95,6 +95,13 @@ with the settings `fast` had before).
 | `fast-nortx` | 0.118 / 0.121 (science questions only) | 2.39 (science questions only) | not measured | not measured | 0.1006 / 0.0756 |
 | the official model, for scale | 0.003 | under 0.01 on science questions, up to 0.8 on chat | 0 | | 0 / 0 |
 
+- **What 2.0.1 measured** (12-22, `default`, on one DGX Station, one start as a user makes it). After an answer the RTX drew
+  about 114 W for 30 seconds, while its program looked for more work, and 90 W once that had stopped; some 15 seconds later
+  the card went to its low-power state: 21 W 55 seconds after the answer, 15 W after two minutes. The first words of a short
+  request came after 167 ms when it followed 70 seconds of rest, 176 ms when the same kind of request was sent again at
+  once, and 158 ms another 31 seconds later (medians of five); in these requests' 41,000 calls to the RTX, no answer came
+  late. Right after a rest, order_check with four conversations at once: 96 of 96 answers consistent. Engine steps a
+  second at 1 / 4 conversations: 37.29 / 55.55 (2.0 as released: 36.47 / 55.56).
 - **What 2.0 measured** (12-22, on one DGX Station). `default`, in this order: 1.13, 2.0, 2.0, 1.13, the KLD harness
   as in 1.13. Engine steps a second at 1 / 2 / 4 conversations: 36.07 / 48.39 / 55.89 against 30.37 / 41.17 / 49.94
   (per start three 60-second runs at 1, one at 2, two at 4). KLD on fixed text 0.0387 and 0.0381 against 0.0386 and
@@ -919,6 +926,7 @@ overridden when starting (`K31_X=... engine/k31.sh up`).
 | `K31_PROMPT_SPEC`, `K31_PROMPT_EMPTY_CACHE` | on, on | copies ahead of the plan; PyTorch's cached blocks returned after each prompt chunk |
 | `K31_PROMPT_FIRST_CHUNK`, `K31_PROMPT_FIRST_ROWS`, `K31_PROMPT_FIRST_FREE` | 4096,4096, 4096,8192, on | a new prompt's first two chunks at 4,096 tokens, the second only where it costs no extra pass |
 | `K31_BAND_BULK_ROWS` | 8,192 | the RTX's prompt calls, in rows |
+| `K31_BAND_IDLE_S` | 30 | seconds without a request being worked on before the RTX's program stops; the next step starts it again; 0: never (2.0.1; needs `K31_BAND_BULK=1`, which the profiles with the RTX set) |
 | `K31_BULK_RES_PAUSE` | `feed` | while the RTX reads a prompt chunk, no new band entries (`bank`, `swaps`: no CPU-memory refreshes, no moves into GPU memory; empty: none paused); a runtime flag (1.4) |
 | `K31_I8_ROWS`, `K31_I8_ACC` | 32, on | the most rows one int8 launch takes (8: 1.3's launches; the same bits either way); the routed up-projection adds the shared experts' output in its own kernel (1.4) |
 | `K31_STAGER_SMS`, `K31_STAGER_SMS_EAGER`, `K31_STAGER_SWAR`, `K31_DSA_WKV_EARLY` | 48, 24, on, on | processors copying a decode step's CPU-memory experts (prompt chunks: 24); the codes expanded by shifts and masks (the same bytes); the sparse-attention key projection beside the attention (1.4) |
@@ -1068,6 +1076,7 @@ derpk31pro builds on:
 - Moonshot AI's Kimi K3.1 Pro and Inferact's DSpark drafter.
 - [ebfio](https://github.com/ebfio), whose bug report and measurements (issue #1) found the start-up race with the drive
   reads and the engine's dependence on the host's read-ahead settings.
+- [cclee](https://github.com/cclee), who contributed the RTX's rest while nothing is being answered (pull request #3, 2.0.1).
 - vLLM's CPU offload connector (`SimpleCPUOffloadConnector`), which keeps conversations' context in CPU memory (1.6).
 - vLLM's RecoverSSM path for Kimi's linear-attention layers (`--use-replayssm`), which keeps one saved state per
   conversation (1.7).
