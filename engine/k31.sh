@@ -294,6 +294,35 @@ except Exception as e:
   [ -n "$_rl" ] && log "$_rl"
   return 0
 }
+length_warmup() {
+  # Since 2.0. The experts' kernel (DeepGEMM's MegaMoE) is compiled for each layer at each size of call and kept in STATE.
+  # After an install, or an update that changes it, the first prompt of a length waited while its size's kernels (about
+  # 60) compiled: up to 3 minutes. One prompt of each size before "ready" takes that time instead of the first users,
+  # once; at later starts the 19 prompts (69,000 tokens) take about half a minute. WARM_LENGTHS=0: none, as before 2.0
+  # (none with HARNESS=1 either). A failed one is only logged: its size then compiles at its first use.
+  [ "${WARM_LENGTHS:-1}" != 0 ] && [ "${HARNESS:-0}" != 1 ] || return 0
+  local t0=$(date +%s) t1 n r f=$STATE/.warm-length.json k=0 slow=""
+  for n in 100 140 200 270 340 460 600 800 1060 1400 1900 2500 3300 4400 5800 7600 9000 12700 16300; do
+    [ "$n" -lt "$MAXLEN" ] || break
+    python3 -I -c 'import json, sys
+n = int(sys.argv[1])
+print(json.dumps({"model": "kimi-k3.1-pro", "max_tokens": 2, "temperature": 0, "reasoning_effort": "none", "messages": [{"role": "user",
+    "content": f"Page {n}. " + "The harbour log lists tides, ferries and boats. " * (n // 10) + "Say yes."}]}))' "$n" > "$f" || break
+    t1=$(date +%s)
+    r=$(curl -s -m 900 http://127.0.0.1:$PORT/v1/chat/completions -H 'Content-Type: application/json' -d @"$f" | grep -c '"finish_reason"')
+    if [ "${r:-0}" = 0 ]; then
+      log "prompt lengths: the warm-up prompt of about $n tokens was not answered: a length not met yet compiles its kernels at its first use"
+      rm -f "$f"
+      [ "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:$PORT/health)" = 200 ] && return 0
+      log "the server no longer answers"; return 1
+    fi
+    k=$((k + 1)); t1=$(( $(date +%s) - t1 ))
+    [ $t1 -lt 20 ] || { slow="$slow${slow:+, }$n: $t1 s"; log "prompt lengths: about $n tokens: kernels compiled in $t1 s"; }
+  done
+  rm -f "$f"
+  log "prompt lengths: $k warm-up prompts read in $(( $(date +%s) - t0 )) s$([ -n "$slow" ] && echo " (the experts' kernels for these sizes are compiled now, and kept)")"
+  return 0
+}
 vision_warmup() {
   # VISION=1: the first prompt of a new size compiles the expert kernels for that size (DeepGEMM's MegaMoE, one per
   # layer; they are kept in STATE, so this happens once per install), and image requests often come in sizes that text
@@ -666,6 +695,7 @@ json.dump(c, open(sys.argv[3], "w"), indent=2)' "$MODEL/preprocessor_config.json
   for i in $(seq 1 360); do
     if [ "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:$PORT/health)" = 200 ]; then
       if [ "$RECOVER_ON" = 1 ]; then recover_warmup || return 1; fi
+      length_warmup || return 1
       if [ "$VISION" = 1 ]; then vision_warmup || return 1; fi
       log "ready on :$PORT after $((i * 10)) s"
       if [ -n "${K31_KV_HOST:-}" ]; then     # what the store got (the engine's own line)

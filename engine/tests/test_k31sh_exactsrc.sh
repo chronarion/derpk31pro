@@ -68,7 +68,7 @@ chmod +x "$W/bin/"*
 printf 'MemTotal:       %d kB\nMemFree:        1000 kB\nMemAvailable:   %d kB\n' $((494 << 20)) $((100 << 20)) > "$W/meminfo"
 FAIL=0
 run() { local case=$1 tree=$2 prof=$3; shift 3; export STUB_LOG=$W/$case.log; : > "$STUB_LOG"
-  OUT=$(env -i HOME="$HOME" PATH="$W/bin:/usr/bin:/bin" STUB_LOG="$STUB_LOG" MEMINFO="$W/meminfo" "$@" bash "$W/$tree/engine/k31.sh" up "$prof" 2>&1); RC=$?
+  OUT=$(env -i HOME="$HOME" PATH="$W/bin:/usr/bin:/bin" STUB_LOG="$STUB_LOG" MEMINFO="$W/meminfo" WARM_LENGTHS=0 "$@" bash "$W/$tree/engine/k31.sh" up "$prof" 2>&1); RC=$?
   RUN=$(grep '^docker run ' "$STUB_LOG" | grep -v -- '-m band.sidecar' || true); echo "$OUT" > "$W/$case.out"; }
 has() { case "$RUN" in *"$1"*) return 0;; esac; return 1; }
 said() { case "$OUT" in *"$1"*) return 0;; esac; return 1; }
