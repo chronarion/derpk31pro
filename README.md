@@ -87,13 +87,13 @@ Every profile serves up to four conversations of up to 262,144 tokens each (a 26
 3,300 tokens/s with 1.1's prompt path on `nortx`, which `fast` and `fast-nortx` also use since 1.4; at about 2,000
 with the settings `fast` had before).
 
-| how close (lower is closer) | writing its own answers: distance from the official model, 1 / 4 conversations at once | near-impossible tokens per 1,000 (4 at once) | confident mistakes per 1,000 (4 at once) | long answers stuck in a loop (4 at once) | KLD on fixed text, 32 / 512 samples (1 at a time) |
-|---|---|---|---|---|---|
-| `default` | 0.082 / 0.094 | 1.24 | 0.66 | 0 of 72 | 0.0384 (2.0; 1.13 the same night: 0.0387) / not measured yet, expected below `fast`'s 0.0619 |
-| `nortx` | 0.109 / 0.122 | 2.06 | 0.99 | 0 of 72 | 0.0598 (1.0: 0.0616) / not measured yet, expected below `fast-nortx`'s 0.0756 |
-| `fast` | 0.101 / 0.105 (science questions only) | 1.90 (science questions only) | not measured | not measured | 0.0896 / 0.0619 |
-| `fast-nortx` | 0.118 / 0.121 (science questions only) | 2.39 (science questions only) | not measured | not measured | 0.1006 / 0.0756 |
-| the official model, for scale | 0.003 | under 0.01 on science questions, up to 0.8 on chat | 0 | | 0 / 0 |
+| how close (lower is closer; top-1 agreement: higher) | writing its own answers: distance from the official model, 1 / 4 conversations at once | near-impossible tokens per 1,000 (4 at once) | confident mistakes per 1,000 (4 at once) | long answers stuck in a loop (4 at once) | KLD on fixed text, 32 / 512 samples (1 at a time) | top-1 agreement on that text, 32 / 512 samples |
+|---|---|---|---|---|---|---|
+| `default` | 0.082 / 0.094 | 1.24 | 0.66 | 0 of 72 | 0.0384 (2.0; 1.13 the same night: 0.0387) / not measured yet, expected below `fast`'s 0.0619 | 94.6% (2.0; 1.13 the same night: 94.7%) / not measured yet |
+| `nortx` | 0.109 / 0.122 | 2.06 | 0.99 | 0 of 72 | 0.0598 (1.0: 0.0616) / not measured yet, expected below `fast-nortx`'s 0.0756 | 93.1% (1.0: 92.9%) / not measured yet |
+| `fast` | 0.101 / 0.105 (science questions only) | 1.90 (science questions only) | not measured | not measured | 0.0896 / 0.0619 | 91.4% / 90.8% |
+| `fast-nortx` | 0.118 / 0.121 (science questions only) | 2.39 (science questions only) | not measured | not measured | 0.1006 / 0.0756 | 90.8% / 89.8% |
+| the official model, for scale | 0.003 | under 0.01 on science questions, up to 0.8 on chat | 0 | | 0 / 0 | 100% / 100% |
 
 - **What 2.0.1 measured** (12-22, `default`, on one DGX Station, one start as a user makes it). After an answer the RTX drew
   about 114 W for 30 seconds, while its program looked for more work, and 90 W once that had stopped; some 15 seconds later
@@ -214,6 +214,9 @@ How these numbers are measured:
   [Measuring what the engine writes](#measuring-what-the-engine-writes).
 - **KLD on fixed text** (lower is closer): how far the next-token probabilities are from the official model's on text
   the official model would write, read one conversation at a time. See [Measuring KLD](#measuring-kld).
+- **Top-1 agreement** (higher is closer): how often the engine's most likely next token is the official model's, at the
+  same positions of the same runs as the KLD beside it. Both read the same fixed text, so this is not how often whole
+  answers match.
 
 ## What you need
 
